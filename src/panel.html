@@ -11,6 +11,7 @@
     <header class="panel-header">
       <div class="panel-top-row">
         <div class="panel-title-wrap">
+          <span class="panel-brand-dot" aria-hidden="true"></span>
           <span class="panel-title">Bot 指挥台</span>
         </div>
         <div class="panel-actions">
@@ -30,36 +31,57 @@
           type="text"
           class="search-input"
           id="searchInput"
-          placeholder="搜索 Bot / 群组 / 职责…"
+          placeholder="搜索 Bot / 角色 / 群组 / 动态…"
           autocomplete="off"
         />
-        <select class="host-select" id="hostSelect" aria-label="节点筛选">
-          <option value="all">全部节点</option>
-        </select>
+        <div class="filter-selects">
+          <div class="select-wrap">
+            <select class="filter-select" id="hostSelect" aria-label="节点筛选">
+              <option value="all">全部节点</option>
+            </select>
+          </div>
+          <div class="select-wrap">
+            <select class="filter-select" id="groupSelect" aria-label="群组筛选">
+              <option value="all">全部群组</option>
+            </select>
+          </div>
+        </div>
       </div>
 
       <div class="status-pills" id="statusPills"></div>
     </header>
 
-    <section class="manager-drawer hidden" id="managerDrawer" aria-label="群组管理">
-      <div class="manager-head">
-        <span class="manager-title">群组管理</span>
-        <button type="button" class="danger-btn" id="closeManagerBtn">收起</button>
-      </div>
-      <div class="manager-create">
-        <input type="text" class="manager-icon-input" id="newGroupIcon" value="👥" maxlength="4" aria-label="群组图标" />
-        <input type="text" class="manager-name-input" id="newGroupName" placeholder="新建群组名称，如项目组" />
-        <button type="button" class="primary-btn" id="addGroupBtn">新建</button>
-      </div>
-      <div class="manager-list" id="managerList"></div>
-      <div class="manager-footer">
-        <button type="button" class="primary-btn" id="saveGroupsBtn">保存群组</button>
-      </div>
-    </section>
-
     <main class="panel-scroll" id="panelScroll"></main>
 
     <section class="chats-drawer hidden" id="chatsDrawer" aria-label="Bot 历史会话"></section>
+  </div>
+
+  <!-- 独立群组管理弹窗（打开时不自动聚焦任何输入框） -->
+  <div class="modal-backdrop hidden" id="managerBackdrop" role="dialog" aria-modal="true" aria-labelledby="managerModalTitle">
+    <section class="manager-modal" id="managerDrawer">
+      <div class="manager-head">
+        <div class="manager-head-text">
+          <span class="manager-title" id="managerModalTitle">群组管理</span>
+          <span class="manager-subtitle">自定义分组仅用于指挥台分类展示，不影响 Orca 原生群聊关系</span>
+        </div>
+        <button type="button" class="modal-close-btn" id="closeManagerBtn" aria-label="关闭弹窗" title="关闭">✕</button>
+      </div>
+      <div class="manager-dirty-bar hidden" id="managerDirtyBar">
+        <span>当前有未保存的群组修改，确定放弃并关闭吗？</span>
+        <div class="manager-dirty-actions">
+          <button type="button" class="danger-solid-btn" id="discardManagerBtn">放弃修改</button>
+          <button type="button" class="ghost-btn" id="cancelCloseManagerBtn">继续编辑</button>
+        </div>
+      </div>
+      <div class="manager-body" id="managerList"></div>
+      <div class="manager-footer">
+        <span class="manager-footer-meta" id="managerFooterMeta"></span>
+        <div class="manager-footer-actions">
+          <button type="button" class="ghost-btn" id="cancelManagerBtn">取消</button>
+          <button type="button" class="primary-btn" id="saveGroupsBtn">保存群组</button>
+        </div>
+      </div>
+    </section>
   </div>
 
   <div class="toast hidden" id="toast" role="status"></div>

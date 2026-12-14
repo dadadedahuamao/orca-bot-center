@@ -7,12 +7,18 @@ import {
   buildOpenGroupChatPayload,
   createInitialPanelState,
   findPanelBot,
+  getFilteredUniqueBots,
   getVisibleSections,
+  paginateList,
+  renderAvatarInnerHtml,
   renderChatsDrawerHtml,
+  renderGroupFilterOptionsHtml,
   renderHostOptionsHtml,
   renderManagerHtml,
   renderSectionsHtml,
-  renderStatusPillsHtml
+  renderStatusPillsHtml,
+  renderTableViewHtml,
+  reorderGroupIds
 } from './panel-core.js'
 
 const SAMPLE_SNAPSHOT = {
@@ -344,4 +350,69 @@ test('builds strict JSON-safe RPC payloads with explicit targetType isolation', 
   assert.equal('groupName' in minimalGroupPayload, false)
   assert.equal('host' in minimalGroupPayload, false)
   assert.equal('folderWorkspaceId' in minimalGroupPayload, false)
+})
+
+test('renders avatar placeholders with avatarKey, deduplicates list view with sequential numbering and pagination, and renders modal confirmation controls', () => {
+  // 缺图但有 avatarKey 时输出可原地回填的占位容器
+  const placeholder = renderAvatarInnerHtml(
+    { id: 'b-missing', name: '缺图Bot', avatarKey: 'custom:b-missing', avatarVersion: '100-500', emoji: '⚡' },
+    { avatarAssets: {} },
+    {},
+    false
+  )
+  assert.ok(placeholder.includes('avatar-placeholder'))
+  assert.ok(placeholder.includes('data-avatar-key="custom:b-missing"'))
+  assert.ok(placeholder.includes('data-avatar-version="100-500"'))
+
+  // 同时在自定义分组与原生群聊中的成员在列表视图按 host::id 去重，并按分页连续编号
+  const bot1 = SAMPLE_SNAPSHOT.groups[0].bots[0]
+  const bot2 = SAMPLE_SNAPSHOT.groups[0].bots[1]
+  const bot3 = SAMPLE_SNAPSHOT.soloBots[0]
+  const multiSnap = {
+    ...SAMPLE_SNAPSHOT,
+    bots: [bot1, bot2, bot3],
+    groups: [
+      { id: 'cg-1', name: '自定义组', icon: '⚡', source: 'custom', botIds: [bot1.id], bots: [bot1], counts: { all: 1, waiting: 0, working: 1, idle: 0, paused: 0 } },
+      SAMPLE_SNAPSHOT.groups[0]
+    ]
+  }
+  const state = { ...createInitialPanelState('list'), loading: false, snapshot: multiSnap, page: 1, pageSize: 10 }
+  const unique = getFilteredUniqueBots(multiSnap, state)
+  assert.equal(unique.length, 3)
+
+  const tableHtml = renderTableViewHtml(unique, state)
+  assert.ok(tableHtml.includes('<th class="col-seq">序号</th>'))
+  assert.ok(tableHtml.includes('<td class="col-seq">01</td>'))
+  assert.ok(tableHtml.includes('<td class="col-seq">03</td>'))
+  assert.ok(tableHtml.includes('10 条/页'))
+  assert.ok(tableHtml.includes('20 条/页'))
+  assert.ok(tableHtml.includes('50 条/页'))
+
+  const paged = paginateList(Array.from({ length: 15 }, (_, i) => ({ id: `b-${i}` })), 2, 10)
+  assert.equal(paged.totalPages, 2)
+  assert.equal(paged.startIndex, 10)
+  assert.equal(paged.items.length, 5)
+
+  const groupOpts = renderGroupFilterOptionsHtml(multiSnap, 'cg-1')
+  assert.ok(groupOpts.includes('自定义组 (1)'))
+  assert.ok(groupOpts.includes('[群聊] 示例项目团队 (2)'))
+
+  // 删除二次确认与远端会话浮层提示
+  const mgrConfirm = renderManagerHtml(multiSnap.customGroups, multiSnap.bots, multiSnap, {}, 'group-custom', 'group-custom')
+  assert.ok(mgrConfirm.includes('data-mgr-delete-confirm="group-custom"'))
+  assert.ok(mgrConfirm.includes('确认删除'))
+
+  const remoteDrawer = renderChatsDrawerHtml({ ...state, expandedChatsBot: bot2, expandedChats: [] })
+  assert.ok(remoteDrawer.includes('点击卡片可在本机打开远端主工作区'))
+
+  // 分组拖拽排序：支持把原生群聊拖到自定义分组之前，并渲染拖拽手柄
+  const reordered = reorderGroupIds([], ['cg-1', 'db:group-demo', 'solo-bots'], 'db:group-demo', 'cg-1', 'before')
+  assert.deepEqual(reordered, ['db:group-demo', 'cg-1', 'solo-bots'])
+  const reorderedAfter = reorderGroupIds(reordered, ['db:group-demo', 'cg-1', 'solo-bots'], 'db:group-demo', 'solo-bots', 'after')
+  assert.deepEqual(reorderedAfter, ['cg-1', 'solo-bots', 'db:group-demo'])
+  const orderedSections = getVisibleSections(multiSnap, { ...createInitialPanelState('grid'), snapshot: multiSnap, groupOrder: reordered })
+  assert.deepEqual(orderedSections.map((s) => s.id), ['db:group-demo', 'cg-1', 'solo-bots'])
+  const dragHtml = renderSectionsHtml(orderedSections, { ...createInitialPanelState('grid'), loading: false, snapshot: multiSnap, groupOrder: reordered })
+  assert.ok(dragHtml.includes('data-drag-group="db:group-demo"'))
+  assert.ok(dragHtml.includes('data-drag-group="cg-1"'))
 })
