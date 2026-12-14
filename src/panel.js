@@ -4,28 +4,35 @@ import {
   buildListChatsPayload,
   buildOpenChatPayload,
   buildOpenGroupChatPayload,
+  CHATS_PARENT_COLLAPSE_KEY,
   createInitialPanelState,
   findPanelBot,
   getAllBotsFromSnapshot,
   getBotMemberKey,
   getFilteredUniqueBots,
   getVisibleSections,
+  isChatChildOpen,
+  isChatParentOpen,
   PAGE_SIZE_OPTIONS,
   paginateList,
   renderChatsDrawerHtml,
   renderGroupFilterOptionsHtml,
+  renderGroupGlyphInnerHtml,
   renderHostOptionsHtml,
+  renderIconPopoverHtml,
   renderManagerHtml,
   renderSectionsHtml,
   renderStatusPillsHtml,
   reorderGroupIds,
-  resolveBotAvatarUrl
+  resolveBotAvatarUrl,
+  resolveGroupIconId
 } from './panel-core.js'
 
 const STORAGE_VIEW_KEY = 'ui.viewMode'
 const STORAGE_COLLAPSED_KEY = 'ui.collapsedGroups'
 const STORAGE_PAGE_SIZE_KEY = 'ui.pageSize'
 const STORAGE_GROUP_ORDER_KEY = 'ui.groupOrder'
+const STORAGE_FILTERS_KEY = 'ui.filters'
 
 const AVATAR_CHUNK_BYTES = 512 * 1024
 const AVATAR_CONCURRENCY = 4
@@ -52,12 +59,18 @@ const elManagerFooterMeta = document.getElementById('managerFooterMeta')
 const elSaveGroupsBtn = document.getElementById('saveGroupsBtn')
 const elCancelManagerBtn = document.getElementById('cancelManagerBtn')
 const elCloseManagerBtn = document.getElementById('closeManagerBtn')
+const elIconPopover = document.getElementById('iconPopover')
+const elManagerPillToast = document.getElementById('managerPillToast')
+const elManagerPillToastText = document.getElementById('managerPillToastText')
 const elToast = document.getElementById('toast')
 
 let toastTimer = null
+let managerPillTimer = null
 let chatsRequestSeq = 0
 let chatsAnchorEl = null
 let draggingGroupId = null
+let iconPopoverGroupId = null
+let savedDraftBaseline = []
 const openingTargets = new Set()
 
 // 头像按需分块加载状态：LRU 缓存 + 4 路并发队列 + 同键合并 + 失败版本记忆
@@ -75,7 +88,29 @@ function showToast(message, isError = false) {
   if (toastTimer) clearTimeout(toastTimer)
   toastTimer = setTimeout(() => {
     elToast.classList.add('hidden')
-  }, 3200)
+  }, 2600)
+}
+
+function showManagerPillToast(message, isError = false) {
+  if (!elManagerPillToast || !elManagerPillToastText) {
+    showToast(message, isError)
+    return
+  }
+  elManagerPillToastText.textContent = message
+  elManagerPillToast.classList.toggle('is-warn', Boolean(isError))
+  elManagerPillToast.classList.remove('hidden')
+  if (managerPillTimer) clearTimeout(managerPillTimer)
+  managerPillTimer = setTimeout(() => {
+    elManagerPillToast.classList.add('hidden')
+  }, 2400)
+}
+
+function hideManagerPillToast() {
+  if (managerPillTimer) {
+    clearTimeout(managerPillTimer)
+    managerPillTimer = null
+  }
+  elManagerPillToast?.classList.add('hidden')
 }
 
 function persistCollapsed() {
@@ -96,6 +131,15 @@ function persistPageSize(size) {
 function persistGroupOrder() {
   if (typeof orca === 'undefined' || !orca?.storage) return
   void orca.storage.set(STORAGE_GROUP_ORDER_KEY, [...state.groupOrder]).catch(() => {})
+}
+
+function persistFilters() {
+  if (typeof orca === 'undefined' || !orca?.storage) return
+  void orca.storage.set(STORAGE_FILTERS_KEY, {
+    statusFilter: state.statusFilter || 'all',
+    hostFilter: state.hostFilter || 'all',
+    groupFilter: state.groupFilter || 'all'
+  }).catch(() => {})
 }
 
 function botFromCard(card) {
@@ -253,10 +297,12 @@ function scheduleMissingAvatarLoads(snapshot) {
   pumpAvatarQueue()
 }
 
-// 局部更新：顶部状态胶囊与筛选下拉
+// 局部更新：顶部工具栏、状态胶囊与筛选下拉
 function renderHeaderControls() {
   elGridBtn?.classList.toggle('active', state.view === 'grid')
+  elGridBtn?.setAttribute('aria-pressed', state.view === 'grid' ? 'true' : 'false')
   elListBtn?.classList.toggle('active', state.view === 'list')
+  elListBtn?.setAttribute('aria-pressed', state.view === 'list' ? 'true' : 'false')
   elManagerBtn?.classList.toggle('active', state.managerOpen)
 
   if (elStatusPills) {
@@ -265,19 +311,27 @@ function renderHeaderControls() {
     elStatusPills.innerHTML = renderStatusPillsHtml(unavailable ? null : state.snapshot?.counts, state.statusFilter)
   }
 
+  const hasValidSnapshot = Boolean(state.snapshot && !state.snapshot.rosterError)
+
   if (elHostSelect) {
-    const hostIds = new Set((state.snapshot?.hosts || []).map((h) => h.id))
-    if (state.hostFilter !== 'all' && !hostIds.has(state.hostFilter)) {
-      state.hostFilter = 'all'
+    if (hasValidSnapshot) {
+      const hostIds = new Set((state.snapshot?.hosts || []).map((h) => h.id))
+      if (state.hostFilter !== 'all' && !hostIds.has(state.hostFilter)) {
+        state.hostFilter = 'all'
+      }
     }
     elHostSelect.innerHTML = renderHostOptionsHtml(state.snapshot?.hosts || [], state.hostFilter)
   }
 
   if (elGroupSelect) {
-    const validGroups = new Set((state.snapshot?.groups || []).map((g) => g.id))
-    if ((state.snapshot?.soloBots || []).length > 0) validGroups.add('solo-bots')
-    if (state.groupFilter !== 'all' && !validGroups.has(state.groupFilter)) {
-      state.groupFilter = 'all'
+    if (hasValidSnapshot) {
+      const groups = state.snapshot?.groups || []
+      const validGroups = new Set(groups.map((g) => g.id))
+      if (groups.some((g) => g.source === 'db')) validGroups.add('chats')
+      if ((state.snapshot?.soloBots || []).length > 0) validGroups.add('solo-bots')
+      if (state.groupFilter !== 'all' && !validGroups.has(state.groupFilter)) {
+        state.groupFilter = 'all'
+      }
     }
     elGroupSelect.innerHTML = renderGroupFilterOptionsHtml(state.snapshot, state.groupFilter)
   }
@@ -358,6 +412,46 @@ function renderChatsDrawer() {
   }
 }
 
+// 图标选择浮层控制
+function closeIconPopover() {
+  iconPopoverGroupId = null
+  elIconPopover?.classList.add('hidden')
+}
+
+function openIconPopover(anchorEl, groupId) {
+  if (!elIconPopover || !anchorEl) return
+  const group = state.draftGroups.find((g) => g.id === groupId)
+  if (!group) return
+  iconPopoverGroupId = groupId
+  const currentIcon = resolveGroupIconId(group)
+  elIconPopover.innerHTML = renderIconPopoverHtml(currentIcon)
+  elIconPopover.classList.remove('hidden')
+
+  const rect = anchorEl.getBoundingClientRect()
+  const popW = elIconPopover.offsetWidth || 168
+  const popH = elIconPopover.offsetHeight || 132
+  const vw = window.innerWidth || 420
+  const vh = window.innerHeight || 680
+  const left = Math.max(10, Math.min(vw - popW - 10, Math.round(rect.left)))
+  const spaceBelow = vh - rect.bottom - 10
+  const top = spaceBelow >= popH
+    ? Math.round(rect.bottom + 6)
+    : Math.max(10, Math.round(rect.top - popH - 6))
+  elIconPopover.style.left = `${left}px`
+  elIconPopover.style.top = `${top}px`
+}
+
+function cloneDraftGroups(list) {
+  return (list || []).map((g) => ({
+    ...g,
+    botIds: [...(g.botIds || [])]
+  }))
+}
+
+function recomputeManagerDirty() {
+  state.managerDirty = JSON.stringify(savedDraftBaseline) !== JSON.stringify(state.draftGroups)
+}
+
 function updateManagerFooterMeta() {
   if (!elManagerFooterMeta) return
   const allBots = getAllBotsFromSnapshot(state.snapshot)
@@ -370,9 +464,35 @@ function updateManagerFooterMeta() {
       }
     }
   }
-  const summary = `共 ${state.draftGroups.length} 个自定义分组 · 已分配 ${assignedSet.size}/${allBots.length} 位成员`
-  elManagerFooterMeta.textContent = state.managerDirty ? `${summary} · 有未保存修改` : summary
-  elManagerFooterMeta.classList.toggle('dirty', state.managerDirty)
+  if (state.managerDirty) {
+    elManagerFooterMeta.innerHTML = `
+      <span class="dirty-dot" aria-hidden="true"></span>
+      <span class="footer-meta-dirty-text">有未保存更改 · 已分配 ${assignedSet.size}/${allBots.length} 位成员</span>
+      <button type="button" class="inline-link-btn" data-mgr-restore="1">还原</button>
+    `
+  } else {
+    elManagerFooterMeta.innerHTML = `<span>共 ${state.draftGroups.length} 个自定义分组 · 已分配 ${assignedSet.size}/${allBots.length} 位成员</span>`
+  }
+}
+
+function setCreateInlineError(message) {
+  state.managerCreateError = message || ''
+  const input = elManagerList?.querySelector('[data-mgr-new-name]')
+  const errBox = elManagerList?.querySelector('[data-mgr-create-error]')
+  if (errBox) {
+    const textSpan = errBox.querySelector('span')
+    if (textSpan && message) textSpan.textContent = message
+    errBox.classList.toggle('hidden', !message)
+  }
+  if (input) {
+    if (message) {
+      input.classList.remove('is-error')
+      void input.offsetWidth
+      input.classList.add('is-error')
+    } else {
+      input.classList.remove('is-error')
+    }
+  }
 }
 
 // 局部更新：独立群组管理弹窗（仅主动打开或编辑弹窗内动作时调用，后台推送不打断输入）
@@ -380,7 +500,12 @@ function renderManagerModal() {
   if (!elManagerBackdrop) return
   elManagerBackdrop.classList.toggle('hidden', !state.managerOpen)
   elManagerDirtyBar?.classList.toggle('hidden', !state.managerConfirmClose)
-  if (state.managerOpen && elManagerList) {
+  if (!state.managerOpen) {
+    closeIconPopover()
+    hideManagerPillToast()
+    return
+  }
+  if (elManagerList) {
     elManagerList.innerHTML = renderManagerHtml(
       state.draftGroups,
       getAllBotsFromSnapshot(state.snapshot),
@@ -388,7 +513,12 @@ function renderManagerModal() {
       state.avatarCache,
       state.activeDraftGroupId,
       state.managerConfirmDeleteId,
-      state.managerMemberFilter
+      state.managerMemberFilter,
+      {
+        createError: state.managerCreateError,
+        createInputValue: state.managerCreateName,
+        readonlyExpanded: state.managerReadonlyExpanded
+      }
     )
     updateManagerFooterMeta()
   }
@@ -408,7 +538,13 @@ function syncSnapshotIntoState(snapshot) {
   state.snapshot = snapshot
   state.loading = false
   if (!state.managerOpen) {
-    state.draftGroups = (snapshot.customGroups || []).map((g) => ({ ...g, botIds: [...g.botIds] }))
+    const normalized = (snapshot.customGroups || []).map((g) => ({
+      ...g,
+      icon: resolveGroupIconId(g),
+      botIds: [...(g.botIds || [])]
+    }))
+    state.draftGroups = cloneDraftGroups(normalized)
+    savedDraftBaseline = cloneDraftGroups(normalized)
     state.managerDirty = false
   }
   if (state.expandedChatsBot) {
@@ -443,6 +579,9 @@ async function openBot(bot, chatId) {
   const lockKey = `${getBotMemberKey(bot)}::${chatId || 'home'}`
   if (openingTargets.has(lockKey)) return
   openingTargets.add(lockKey)
+  // 切换会话前确保当前折叠展开与筛选态已落盘，避免跨工作区刷新回退
+  persistCollapsed()
+  persistFilters()
   try {
     const payload = buildOpenChatPayload(bot, chatId)
     const res = await orca.plugin.request('bots.openChat', payload)
@@ -471,6 +610,8 @@ async function openGroup(group) {
   const lockKey = `group::${group.id}`
   if (openingTargets.has(lockKey)) return
   openingTargets.add(lockKey)
+  persistCollapsed()
+  persistFilters()
   try {
     const payload = buildOpenGroupChatPayload(group)
     const res = await orca.plugin.request('bots.openGroupChat', payload)
@@ -512,7 +653,6 @@ async function toggleBotChats(bot, anchorEl = null) {
     state.expandedChatsLoading = false
     if (res?.ok) {
       state.expandedChats = res.chats || []
-      // 用实际拉取到的可打开单聊数校准按钮显示，确保卡片数字与浮层条数完全一致
       if (bot.chatsCount !== state.expandedChats.length) {
         bot.chatsCount = state.expandedChats.length
         renderMainContent()
@@ -539,12 +679,18 @@ function openManager() {
   state.managerConfirmClose = false
   state.managerConfirmDeleteId = null
   state.managerMemberFilter = 'all'
-  state.draftGroups = (state.snapshot?.customGroups || []).map((g) => ({
+  state.managerCreateError = ''
+  state.managerCreateName = ''
+  state.managerReadonlyExpanded = false
+  const initialGroups = (state.snapshot?.customGroups || []).map((g) => ({
     ...g,
-    botIds: [...g.botIds]
+    icon: resolveGroupIconId(g),
+    botIds: [...(g.botIds || [])]
   }))
+  state.draftGroups = cloneDraftGroups(initialGroups)
+  savedDraftBaseline = cloneDraftGroups(initialGroups)
   state.activeDraftGroupId = state.draftGroups[0]?.id || null
-  // 打开弹窗时不自动聚焦任何输入框或按钮
+  // 打开弹窗时绝不自动聚焦任何输入框或按钮
   if (document.activeElement && typeof document.activeElement.blur === 'function') {
     document.activeElement.blur()
   }
@@ -558,12 +704,17 @@ function forceCloseManager() {
   state.managerDirty = false
   state.managerConfirmClose = false
   state.managerConfirmDeleteId = null
+  state.managerCreateError = ''
+  state.managerCreateName = ''
+  closeIconPopover()
+  hideManagerPillToast()
   elManagerBtn?.classList.remove('active')
   renderManagerModal()
 }
 
 function requestCloseManager() {
   if (!state.managerOpen) return
+  closeIconPopover()
   if (state.managerDirty) {
     state.managerConfirmClose = true
     elManagerDirtyBar?.classList.remove('hidden')
@@ -574,13 +725,21 @@ function requestCloseManager() {
 
 async function saveDraftGroups() {
   if (typeof orca === 'undefined' || !orca?.plugin) return
+  const emptyGroup = state.draftGroups.find((g) => !(g.name || '').trim())
+  if (emptyGroup) {
+    state.activeDraftGroupId = emptyGroup.id
+    renderManagerModal()
+    showManagerPillToast('请先填写分组名称再保存', true)
+    return
+  }
+
   try {
     const cleaned = state.draftGroups
       .map((g) => ({
         id: g.id,
         name: (g.name || '').trim(),
-        icon: (g.icon || '👥').trim() || '👥',
-        botIds: [...g.botIds]
+        icon: resolveGroupIconId(g),
+        botIds: [...(g.botIds || [])]
       }))
       .filter((g) => g.name.length > 0)
 
@@ -590,9 +749,9 @@ async function saveDraftGroups() {
     }
     forceCloseManager()
     render({ skipManager: true })
-    showToast('群组已保存')
+    showToast('群组配置已保存')
   } catch (err) {
-    showToast(`保存群组失败：${err?.message || String(err)}`, true)
+    showManagerPillToast(`保存群组失败：${err?.message || String(err)}`, true)
   }
 }
 
@@ -632,8 +791,44 @@ elManagerBackdrop?.addEventListener('click', (e) => {
   }
 })
 
+elManagerFooterMeta?.addEventListener('click', (e) => {
+  if (e.target.closest('[data-mgr-restore]')) {
+    state.draftGroups = cloneDraftGroups(savedDraftBaseline)
+    state.managerDirty = false
+    state.managerConfirmClose = false
+    state.managerConfirmDeleteId = null
+    state.managerCreateError = ''
+    if (!state.draftGroups.some((g) => g.id === state.activeDraftGroupId)) {
+      state.activeDraftGroupId = state.draftGroups[0]?.id || null
+    }
+    closeIconPopover()
+    renderManagerModal()
+    scheduleMissingAvatarLoads(state.snapshot)
+    showManagerPillToast('已还原到上次保存状态')
+  }
+})
+
+elIconPopover?.addEventListener('click', (e) => {
+  const opt = e.target.closest('[data-pick-icon]')
+  if (!opt || !iconPopoverGroupId) return
+  const picked = opt.getAttribute('data-pick-icon')
+  const group = state.draftGroups.find((g) => g.id === iconPopoverGroupId)
+  if (group && picked) {
+    group.icon = picked
+    recomputeManagerDirty()
+    state.managerConfirmClose = false
+    closeIconPopover()
+    renderManagerModal()
+    scheduleMissingAvatarLoads(state.snapshot)
+  }
+})
+
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
+    if (elIconPopover && !elIconPopover.classList.contains('hidden')) {
+      closeIconPopover()
+      return
+    }
     if (state.managerOpen) {
       requestCloseManager()
     } else if (state.expandedChatsBot) {
@@ -643,6 +838,11 @@ document.addEventListener('keydown', (e) => {
 })
 
 document.addEventListener('click', (e) => {
+  if (elIconPopover && !elIconPopover.classList.contains('hidden')) {
+    if (!elIconPopover.contains(e.target) && !e.target.closest?.('[data-mgr-icon-trigger]')) {
+      closeIconPopover()
+    }
+  }
   if (!state.expandedChatsBot) return
   if (elChatsDrawer?.contains(e.target)) return
   if (e.target.closest?.('[data-chats-bot]')) return
@@ -659,29 +859,41 @@ window.addEventListener('resize', () => {
   if (state.expandedChatsBot) {
     positionChatsPopover()
   }
+  if (elIconPopover && !elIconPopover.classList.contains('hidden')) {
+    closeIconPopover()
+  }
 })
 
 function addDraftGroupFromInput() {
   const input = elManagerList?.querySelector('[data-mgr-new-name]')
   const name = (input?.value || '').trim()
   if (!name) {
-    showToast('请输入新分组名称', true)
+    setCreateInlineError('请输入新分组名称')
     return
   }
+  const duplicated = state.draftGroups.some((g) => (g.name || '').trim() === name)
+  if (duplicated) {
+    setCreateInlineError(`已存在名为「${name}」的分组`)
+    return
+  }
+  setCreateInlineError('')
+  state.managerCreateName = ''
   const newId = `group-${Date.now().toString(36)}`
   state.draftGroups.push({
     id: newId,
     name,
-    icon: '👥',
+    icon: 'layers',
     botIds: []
   })
   state.activeDraftGroupId = newId
-  state.managerDirty = true
+  recomputeManagerDirty()
   state.managerConfirmClose = false
   state.managerConfirmDeleteId = null
   state.managerMemberFilter = 'all'
+  closeIconPopover()
   renderManagerModal()
   scheduleMissingAvatarLoads(state.snapshot)
+  showManagerPillToast(`已新建分组「${name}」`)
 }
 
 elSaveGroupsBtn?.addEventListener('click', () => {
@@ -698,6 +910,7 @@ elSearchInput?.addEventListener('input', (e) => {
 elHostSelect?.addEventListener('change', (e) => {
   state.hostFilter = e.target.value || 'all'
   state.page = 1
+  persistFilters()
   renderMainContent()
   scheduleMissingAvatarLoads(state.snapshot)
 })
@@ -705,6 +918,7 @@ elHostSelect?.addEventListener('change', (e) => {
 elGroupSelect?.addEventListener('change', (e) => {
   state.groupFilter = e.target.value || 'all'
   state.page = 1
+  persistFilters()
   renderMainContent()
   scheduleMissingAvatarLoads(state.snapshot)
 })
@@ -714,10 +928,36 @@ elStatusPills?.addEventListener('click', (e) => {
   if (!btn) return
   state.statusFilter = btn.getAttribute('data-status') || 'all'
   state.page = 1
+  persistFilters()
   renderHeaderControls()
   renderMainContent()
   scheduleMissingAvatarLoads(state.snapshot)
 })
+
+function toggleChatParent() {
+  const wasOpen = isChatParentOpen(state.collapsed)
+  state.collapsed[CHATS_PARENT_COLLAPSE_KEY] = wasOpen
+  persistCollapsed()
+  renderMainContent()
+  scheduleMissingAvatarLoads(state.snapshot)
+}
+
+function toggleChatChild(gid) {
+  if (!gid) return
+  const wasOpen = isChatChildOpen(state.collapsed, gid)
+  state.collapsed[gid] = wasOpen ? true : false
+  persistCollapsed()
+  renderMainContent()
+  scheduleMissingAvatarLoads(state.snapshot)
+}
+
+function toggleCustomGroup(gid) {
+  if (!gid) return
+  state.collapsed[gid] = !state.collapsed[gid]
+  persistCollapsed()
+  renderMainContent()
+  scheduleMissingAvatarLoads(state.snapshot)
+}
 
 elPanelScroll?.addEventListener('click', (e) => {
   if (e.target.closest('[data-drag-group]')) {
@@ -746,28 +986,71 @@ elPanelScroll?.addEventListener('click', (e) => {
     return
   }
 
-  const toggleEl = e.target.closest('[data-toggle-group]')
-  if (toggleEl) {
+  // 群聊「进群聊 ↗」按钮位于子行右侧，优先拦截点击避免误触折叠/展开
+  const groupOpenEl = e.target.closest('[data-open-group]')
+  if (groupOpenEl) {
     e.stopPropagation()
-    const gid = toggleEl.getAttribute('data-toggle-group')
-    if (gid) {
-      state.collapsed[gid] = !state.collapsed[gid]
-      persistCollapsed()
-      renderMainContent()
-    }
+    const group = findGroupById(groupOpenEl.getAttribute('data-open-group'))
+    if (group) void openGroup(group)
     return
   }
 
-  const groupOpenEl = e.target.closest('[data-open-group]')
-  if (groupOpenEl) {
-    const group = findGroupById(groupOpenEl.getAttribute('data-open-group'))
-    if (group) void openGroup(group)
+  // 一级「群聊」父节点折叠/展开
+  const chatParentToggle = e.target.closest('[data-toggle-chat-parent]')
+  if (chatParentToggle) {
+    e.stopPropagation()
+    toggleChatParent()
+    return
+  }
+
+  // 二级具体群聊子行折叠/展开成员卡片
+  const chatChildToggle = e.target.closest('[data-toggle-chat-child]')
+  if (chatChildToggle) {
+    e.stopPropagation()
+    toggleChatChild(chatChildToggle.getAttribute('data-toggle-chat-child'))
+    return
+  }
+
+  // 自定义分组 / 独立 Bot 折叠/展开
+  const toggleEl = e.target.closest('[data-toggle-group]')
+  if (toggleEl) {
+    e.stopPropagation()
+    toggleCustomGroup(toggleEl.getAttribute('data-toggle-group'))
     return
   }
 
   const botEl = e.target.closest('[data-open-bot]')
   if (botEl) {
     void openBot(botFromCard(botEl))
+  }
+})
+
+// 支持键盘 Enter / Space 切换分组折叠展开或进入群聊
+elPanelScroll?.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' && e.key !== ' ') return
+  if (e.target.closest?.('button, input, select, textarea, a')) return
+  const groupOpenEl = e.target.closest?.('[data-open-group]')
+  if (groupOpenEl) {
+    e.preventDefault()
+    const group = findGroupById(groupOpenEl.getAttribute('data-open-group'))
+    if (group) void openGroup(group)
+    return
+  }
+  if (e.target.closest?.('[data-toggle-chat-parent]')) {
+    e.preventDefault()
+    toggleChatParent()
+    return
+  }
+  const chatChildToggle = e.target.closest?.('[data-toggle-chat-child]')
+  if (chatChildToggle) {
+    e.preventDefault()
+    toggleChatChild(chatChildToggle.getAttribute('data-toggle-chat-child'))
+    return
+  }
+  const toggleEl = e.target.closest?.('[data-toggle-group]')
+  if (toggleEl) {
+    e.preventDefault()
+    toggleCustomGroup(toggleEl.getAttribute('data-toggle-group'))
   }
 })
 
@@ -793,7 +1076,7 @@ elPanelScroll?.addEventListener('dragstart', (e) => {
     } catch {
       // 忽略部分环境下的 dataTransfer 限制
     }
-    const header = handle.closest('.group-header, .group-header-a')
+    const header = handle.closest('.group-row-head, .s1-row-head, .s1-native-wrap')
     if (header && typeof e.dataTransfer.setDragImage === 'function') {
       e.dataTransfer.setDragImage(header, 24, 18)
     }
@@ -831,7 +1114,9 @@ elPanelScroll?.addEventListener('drop', (e) => {
 
   const rect = targetBlock.getBoundingClientRect()
   const position = e.clientY > rect.top + rect.height / 2 ? 'after' : 'before'
-  const visibleIds = getVisibleSections(state.snapshot, state).map((s) => s.id)
+  const visibleIds = Array.from(elPanelScroll.querySelectorAll('.group-block[data-group]'))
+    .map((el) => el.getAttribute('data-group'))
+    .filter(Boolean)
   state.groupOrder = reorderGroupIds(state.groupOrder, visibleIds, sourceId, targetId, position)
   persistGroupOrder()
   renderMainContent()
@@ -875,9 +1160,28 @@ elManagerList?.addEventListener('click', (e) => {
     return
   }
 
+  if (e.target.closest('[data-mgr-toggle-readonly]')) {
+    state.managerReadonlyExpanded = !state.managerReadonlyExpanded
+    renderManagerModal()
+    return
+  }
+
+  const iconTrigger = e.target.closest('[data-mgr-icon-trigger]')
+  if (iconTrigger) {
+    e.stopPropagation()
+    const gid = iconTrigger.getAttribute('data-mgr-icon-trigger')
+    if (elIconPopover && !elIconPopover.classList.contains('hidden') && iconPopoverGroupId === gid) {
+      closeIconPopover()
+    } else {
+      openIconPopover(iconTrigger, gid)
+    }
+    return
+  }
+
   const filterBtn = e.target.closest('[data-mgr-filter]')
   if (filterBtn) {
     state.managerMemberFilter = filterBtn.getAttribute('data-mgr-filter') || 'all'
+    closeIconPopover()
     renderManagerModal()
     scheduleMissingAvatarLoads(state.snapshot)
     return
@@ -887,6 +1191,7 @@ elManagerList?.addEventListener('click', (e) => {
   if (selectNav) {
     state.activeDraftGroupId = selectNav.getAttribute('data-mgr-select')
     state.managerConfirmDeleteId = null
+    closeIconPopover()
     renderManagerModal()
     scheduleMissingAvatarLoads(state.snapshot)
     return
@@ -895,6 +1200,7 @@ elManagerList?.addEventListener('click', (e) => {
   const delBtn = e.target.closest('[data-mgr-delete]')
   if (delBtn) {
     state.managerConfirmDeleteId = delBtn.getAttribute('data-mgr-delete')
+    closeIconPopover()
     renderManagerModal()
     return
   }
@@ -909,11 +1215,15 @@ elManagerList?.addEventListener('click', (e) => {
   const confirmDelBtn = e.target.closest('[data-mgr-delete-confirm]')
   if (confirmDelBtn) {
     const gid = confirmDelBtn.getAttribute('data-mgr-delete-confirm')
+    const target = state.draftGroups.find((g) => g.id === gid)
     state.draftGroups = state.draftGroups.filter((g) => g.id !== gid)
     state.managerConfirmDeleteId = null
-    state.managerDirty = true
+    recomputeManagerDirty()
     state.activeDraftGroupId = state.draftGroups[0]?.id || null
+    closeIconPopover()
     renderManagerModal()
+    scheduleMissingAvatarLoads(state.snapshot)
+    if (target) showManagerPillToast(`已删除分组「${target.name}」`)
     return
   }
 
@@ -925,25 +1235,41 @@ elManagerList?.addEventListener('click', (e) => {
     const gid = raw.slice(0, sep)
     const memberKey = raw.slice(sep + 2)
     if (!gid || !memberKey) return
-    // 同时清理旧格式仅存 botId 的记录，避免重复
+
+    const activeGroup = state.draftGroups.find((g) => g.id === gid)
+    const allBots = getAllBotsFromSnapshot(state.snapshot)
+    const bot = allBots.find((b) => getBotMemberKey(b) === memberKey)
     const rawBotId = memberKey.includes('::') ? memberKey.slice(memberKey.indexOf('::') + 2) : memberKey
+
+    const prevOwner = state.draftGroups.find(
+      (g) => (g.botIds || []).includes(memberKey) || (g.botIds || []).includes(rawBotId)
+    )
+    const wasInCurrent = Boolean(
+      activeGroup && ((activeGroup.botIds || []).includes(memberKey) || (activeGroup.botIds || []).includes(rawBotId))
+    )
+
     for (const g of state.draftGroups) {
-      if (g.id === gid) {
-        const hasMember = g.botIds.includes(memberKey) || g.botIds.includes(rawBotId)
-        if (hasMember) {
-          g.botIds = g.botIds.filter((id) => id !== memberKey && id !== rawBotId)
-        } else {
-          g.botIds = [...g.botIds.filter((id) => id !== memberKey && id !== rawBotId), memberKey]
-        }
-      } else {
-        // 自定义分组内部保持单归属
-        g.botIds = g.botIds.filter((id) => id !== memberKey && id !== rawBotId)
-      }
+      g.botIds = (g.botIds || []).filter((id) => id !== memberKey && id !== rawBotId)
     }
-    state.managerDirty = true
+
+    if (activeGroup && !wasInCurrent) {
+      activeGroup.botIds.push(memberKey)
+    }
+
+    recomputeManagerDirty()
     state.managerConfirmClose = false
     renderManagerModal()
     scheduleMissingAvatarLoads(state.snapshot)
+
+    if (activeGroup && bot) {
+      if (wasInCurrent) {
+        showManagerPillToast(`已将「${bot.name}」移出「${activeGroup.name}」`)
+      } else if (prevOwner && prevOwner.id !== activeGroup.id) {
+        showManagerPillToast(`已将「${bot.name}」从「${prevOwner.name}」移入「${activeGroup.name}」`)
+      } else {
+        showManagerPillToast(`已将「${bot.name}」加入「${activeGroup.name}」`)
+      }
+    }
   }
 })
 
@@ -955,30 +1281,28 @@ elManagerList?.addEventListener('keydown', (e) => {
 })
 
 elManagerList?.addEventListener('input', (e) => {
-  const iconInput = e.target.closest('[data-mgr-icon]')
-  if (iconInput) {
-    const gid = iconInput.getAttribute('data-mgr-icon')
-    const g = state.draftGroups.find((x) => x.id === gid)
-    if (g) {
-      g.icon = iconInput.value
-      state.managerDirty = true
-      const navIcon = elManagerList.querySelector(`[data-mgr-select="${CSS.escape(gid)}"] .manager-nav-icon`)
-      if (navIcon) navIcon.textContent = g.icon || '👥'
-      updateManagerFooterMeta()
+  const newNameInput = e.target.closest('[data-mgr-new-name]')
+  if (newNameInput) {
+    state.managerCreateName = newNameInput.value || ''
+    if (state.managerCreateError) {
+      setCreateInlineError('')
     }
     return
   }
+
   const nameInput = e.target.closest('[data-mgr-name]')
   if (nameInput) {
     const gid = nameInput.getAttribute('data-mgr-name')
     const g = state.draftGroups.find((x) => x.id === gid)
     if (g) {
       g.name = nameInput.value
-      state.managerDirty = true
+      recomputeManagerDirty()
       const navItem = elManagerList.querySelector(`[data-mgr-select="${CSS.escape(gid)}"] .manager-nav-name`)
       if (navItem) {
-        navItem.textContent = g.name || '未命名分组'
+        navItem.textContent = g.name.trim() || '未命名分组'
       }
+      const navIcon = elManagerList.querySelector(`[data-mgr-select="${CSS.escape(gid)}"] .manager-nav-icon`)
+      if (navIcon) navIcon.innerHTML = renderGroupGlyphInnerHtml(g)
       updateManagerFooterMeta()
     }
   }
@@ -1008,11 +1332,12 @@ async function init() {
   }
 
   try {
-    const [savedView, savedCollapsed, savedPageSize, savedGroupOrder, defaultView] = await Promise.all([
+    const [savedView, savedCollapsed, savedPageSize, savedGroupOrder, savedFilters, defaultView] = await Promise.all([
       orca.storage.get(STORAGE_VIEW_KEY).catch(() => null),
       orca.storage.get(STORAGE_COLLAPSED_KEY).catch(() => null),
       orca.storage.get(STORAGE_PAGE_SIZE_KEY).catch(() => null),
       orca.storage.get(STORAGE_GROUP_ORDER_KEY).catch(() => null),
+      orca.storage.get(STORAGE_FILTERS_KEY).catch(() => null),
       orca.settings.get('defaultView').catch(() => 'grid')
     ])
     if (savedView === 'grid' || savedView === 'list') {
@@ -1029,6 +1354,17 @@ async function init() {
     if (Array.isArray(savedGroupOrder)) {
       state.groupOrder = savedGroupOrder.filter((id) => typeof id === 'string' && id.trim().length > 0)
     }
+    if (savedFilters && typeof savedFilters === 'object' && !Array.isArray(savedFilters)) {
+      if (['all', 'waiting', 'working', 'idle', 'paused'].includes(savedFilters.statusFilter)) {
+        state.statusFilter = savedFilters.statusFilter
+      }
+      if (typeof savedFilters.hostFilter === 'string' && savedFilters.hostFilter.trim()) {
+        state.hostFilter = savedFilters.hostFilter
+      }
+      if (typeof savedFilters.groupFilter === 'string' && savedFilters.groupFilter.trim()) {
+        state.groupFilter = savedFilters.groupFilter
+      }
+    }
   } catch {
     // 忽略存储读取失败
   }
@@ -1042,6 +1378,10 @@ async function init() {
   }
 
   await fetchSnapshot(false)
+  // 打开面板时不自动聚焦任何输入框或按钮
+  if (document.activeElement && document.activeElement !== document.body && typeof document.activeElement.blur === 'function') {
+    document.activeElement.blur()
+  }
 }
 
 void init()

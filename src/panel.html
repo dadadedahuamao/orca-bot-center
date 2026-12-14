@@ -9,81 +9,154 @@
 <body>
   <div class="app">
     <header class="panel-header">
-      <div class="panel-top-row">
-        <div class="panel-title-wrap">
-          <span class="panel-brand-dot" aria-hidden="true"></span>
-          <span class="panel-title">Bot 指挥台</span>
+      <div class="header-top-row panel-top-row">
+        <div class="brand-title panel-title-wrap">
+          <span class="brand-dot panel-brand-dot" aria-hidden="true"></span>
+          <span class="brand-name panel-title">Bot 指挥台</span>
         </div>
-        <div class="panel-actions">
-          <div class="view-switch" role="group" aria-label="视图切换">
-            <button type="button" class="view-btn active" id="gridBtn">宫格</button>
-            <button type="button" class="view-btn" id="listBtn">列表</button>
+
+        <div class="header-toolbar panel-actions" aria-label="视图与操作工具栏">
+          <!-- Apple / Linear 浅灰微凹底槽 + 纯白微浮起滑块 -->
+          <div class="view-segmented view-switch" role="group" aria-label="视图切换">
+            <button type="button" class="seg-item view-btn active" id="gridBtn" aria-pressed="true">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <rect x="2" y="2" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.5"/>
+                <rect x="9" y="2" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.5"/>
+                <rect x="2" y="9" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.5"/>
+                <rect x="9" y="9" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.5"/>
+              </svg>
+              <span>宫格</span>
+            </button>
+            <button type="button" class="seg-item view-btn" id="listBtn" aria-pressed="false">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M5.5 4H13.5M5.5 8H13.5M5.5 12H13.5" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/>
+                <circle cx="2.6" cy="4" r="1" fill="currentColor"/>
+                <circle cx="2.6" cy="8" r="1" fill="currentColor"/>
+                <circle cx="2.6" cy="12" r="1" fill="currentColor"/>
+              </svg>
+              <span>列表</span>
+            </button>
           </div>
-          <button type="button" class="icon-btn" id="managerBtn" title="群组管理">群组</button>
-          <button type="button" class="icon-btn" id="refreshBtn" title="刷新 Bot 状态">
-            <span class="spin-icon">↻</span>
+
+          <span class="toolbar-divider" aria-hidden="true"></span>
+
+          <!-- 同高（30px）轻质感「群组」图标按钮 -->
+          <button type="button" class="toolbar-soft-btn" id="managerBtn" title="群组管理">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="6" cy="5.5" r="2.2" stroke="currentColor" stroke-width="1.45"/>
+              <path d="M2.2 12.6C2.6 10.4 4.1 9.4 6 9.4C7.9 9.4 9.4 10.4 9.8 12.6" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
+              <circle cx="11.2" cy="6.2" r="1.7" stroke="currentColor" stroke-width="1.4"/>
+              <path d="M10.4 9.6C11.9 9.7 13.2 10.6 13.7 12.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+            </svg>
+            <span>群组</span>
+          </button>
+
+          <!-- 克制无框悬停圆角「刷新」线性图标按钮 -->
+          <button type="button" class="toolbar-icon-btn" id="refreshBtn" title="刷新 Bot 状态" aria-label="刷新 Bot 状态">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M13.2 8A5.2 5.2 0 1 1 11.7 4.3" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/>
+              <path d="M11.8 2.2V4.7H9.3" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
           </button>
         </div>
       </div>
 
-      <div class="search-row">
-        <input
-          type="text"
-          class="search-input"
-          id="searchInput"
-          placeholder="搜索 Bot / 角色 / 群组 / 动态…"
-          autocomplete="off"
-        />
+      <div class="filter-row search-row">
+        <div class="search-box">
+          <span class="search-icon" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+              <circle cx="7.2" cy="7.2" r="4.8" stroke="currentColor" stroke-width="1.5"/>
+              <path d="M10.9 10.9L13.8 13.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+          </span>
+          <input
+            type="text"
+            class="search-input"
+            id="searchInput"
+            placeholder="搜索 Bot / 角色 / 群组 / 动态…"
+            autocomplete="off"
+          />
+        </div>
         <div class="filter-selects">
-          <div class="select-wrap">
-            <select class="filter-select" id="hostSelect" aria-label="节点筛选">
+          <div class="select-box">
+            <select class="custom-select filter-select" id="hostSelect" aria-label="节点筛选">
               <option value="all">全部节点</option>
             </select>
+            <span class="select-chevron" aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+                <path d="M2.8 4.5L6 7.7L9.2 4.5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </span>
           </div>
-          <div class="select-wrap">
-            <select class="filter-select" id="groupSelect" aria-label="群组筛选">
+          <div class="select-box">
+            <select class="custom-select filter-select" id="groupSelect" aria-label="群组筛选">
               <option value="all">全部群组</option>
             </select>
+            <span class="select-chevron" aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+                <path d="M2.8 4.5L6 7.7L9.2 4.5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </span>
           </div>
         </div>
       </div>
 
-      <div class="status-pills" id="statusPills"></div>
+      <div class="status-row status-pills" id="statusPills"></div>
     </header>
 
-    <main class="panel-scroll" id="panelScroll"></main>
+    <main class="panel-scroll hover-scroll" id="panelScroll"></main>
 
     <section class="chats-drawer hidden" id="chatsDrawer" aria-label="Bot 历史会话"></section>
   </div>
 
-  <!-- 独立群组管理弹窗（打开时不自动聚焦任何输入框） -->
+  <!-- 新版「群组管理」弹窗（打开时不自动聚焦任何输入框或按钮） -->
   <div class="modal-backdrop hidden" id="managerBackdrop" role="dialog" aria-modal="true" aria-labelledby="managerModalTitle">
     <section class="manager-modal" id="managerDrawer">
-      <div class="manager-head">
-        <div class="manager-head-text">
-          <span class="manager-title" id="managerModalTitle">群组管理</span>
-          <span class="manager-subtitle">自定义分组仅用于指挥台分类展示，不影响 Orca 原生群聊关系</span>
-        </div>
-        <button type="button" class="modal-close-btn" id="closeManagerBtn" aria-label="关闭弹窗" title="关闭">✕</button>
+      <!-- 弹窗顶部居中紧凑轻浮微胶囊提示（彻底取代底部全宽红框条） -->
+      <div class="modal-pill-toast hidden" id="managerPillToast" role="status">
+        <svg class="pill-toast-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.5"/>
+          <path d="M5.4 8.2L7.1 9.9L10.7 6.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span id="managerPillToastText"></span>
       </div>
-      <div class="manager-dirty-bar hidden" id="managerDirtyBar">
-        <span>当前有未保存的群组修改，确定放弃并关闭吗？</span>
-        <div class="manager-dirty-actions">
-          <button type="button" class="danger-solid-btn" id="discardManagerBtn">放弃修改</button>
-          <button type="button" class="ghost-btn" id="cancelCloseManagerBtn">继续编辑</button>
+
+      <header class="modal-header manager-head">
+        <div class="header-titles manager-head-text">
+          <h2 class="modal-title manager-title" id="managerModalTitle">群组管理</h2>
+          <p class="modal-subtitle manager-subtitle">自定义分组仅用于指挥台分类展示，不影响群聊关系</p>
+        </div>
+        <button type="button" class="icon-close-btn modal-close-btn" id="closeManagerBtn" aria-label="关闭弹窗" title="关闭">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </header>
+
+      <div class="dirty-guard-bar manager-dirty-bar hidden" id="managerDirtyBar">
+        <span>当前有未保存的分组更改，确定放弃并关闭吗？</span>
+        <div class="dirty-guard-actions manager-dirty-actions">
+          <button type="button" class="btn btn-sm btn-danger-solid danger-solid-btn" id="discardManagerBtn">放弃修改</button>
+          <button type="button" class="btn btn-sm btn-ghost ghost-btn" id="cancelCloseManagerBtn">继续编辑</button>
         </div>
       </div>
-      <div class="manager-body" id="managerList"></div>
-      <div class="manager-footer">
-        <span class="manager-footer-meta" id="managerFooterMeta"></span>
-        <div class="manager-footer-actions">
-          <button type="button" class="ghost-btn" id="cancelManagerBtn">取消</button>
-          <button type="button" class="primary-btn" id="saveGroupsBtn">保存群组</button>
+
+      <div class="manager-body hover-scroll" id="managerList"></div>
+
+      <footer class="modal-footer manager-footer">
+        <div class="footer-meta manager-footer-meta" id="managerFooterMeta"></div>
+        <div class="footer-actions manager-footer-actions">
+          <button type="button" class="btn btn-ghost ghost-btn" id="cancelManagerBtn">取消</button>
+          <button type="button" class="btn btn-primary primary-btn" id="saveGroupsBtn">保存群组</button>
         </div>
-      </div>
+      </footer>
     </section>
+
+    <!-- 12 款（4×3）精致线性 SVG 图标选择器浮层 -->
+    <div class="icon-popover hidden" id="iconPopover" role="listbox" aria-label="选择分组线性图标"></div>
   </div>
 
+  <!-- 主面板紧凑微胶囊提示 -->
   <div class="toast hidden" id="toast" role="status"></div>
 
   <script type="module" src="./panel.js"></script>

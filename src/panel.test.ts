@@ -5,20 +5,28 @@ import {
   buildListChatsPayload,
   buildOpenChatPayload,
   buildOpenGroupChatPayload,
+  CHATS_PARENT_COLLAPSE_KEY,
   createInitialPanelState,
   findPanelBot,
   getFilteredUniqueBots,
   getVisibleSections,
+  GROUP_ICONS,
+  isChatChildOpen,
+  isChatParentOpen,
   paginateList,
   renderAvatarInnerHtml,
   renderChatsDrawerHtml,
   renderGroupFilterOptionsHtml,
+  renderGroupGlyphInnerHtml,
   renderHostOptionsHtml,
+  renderIconPopoverHtml,
   renderManagerHtml,
   renderSectionsHtml,
   renderStatusPillsHtml,
   renderTableViewHtml,
-  reorderGroupIds
+  reorderGroupIds,
+  resolveGroupIconId,
+  S1_ICONS
 } from './panel-core.js'
 
 const SAMPLE_SNAPSHOT = {
@@ -173,32 +181,58 @@ test('filters by status, host, and search across bot name, group name, and speci
   assert.equal(searchSections[0].bots[0].id, 'b3')
 })
 
-test('renders Plan A group header, 2-line grid names, list view, real avatars, chats drawer, and group manager', () => {
+test('renders flat top-level groups alongside equal-weight 群聊 collapsible row, linear SVG icons (zero emoji), list view, real avatars, chats drawer, and redesigned group manager', () => {
   const state = {
     ...createInitialPanelState('grid'),
     loading: false,
     snapshot: SAMPLE_SNAPSHOT,
     selectedGroupId: 'db:group-demo'
   }
-  state.collapsed = { 'db:group-demo': true }
+  // 具体群聊展开（false）以同时检验成员卡渲染
+  state.collapsed = { 'db:group-demo': false }
 
   const sections = getVisibleSections(SAMPLE_SNAPSHOT, state)
   const gridHtml = renderSectionsHtml(sections, state)
-  assert.ok(gridHtml.includes('group-block collapsed'))
-  assert.ok(gridHtml.includes('group-header-a selected'))
-  assert.ok(gridHtml.includes('class="group-collapse-btn" data-toggle-group="db:group-demo"'))
-  assert.ok(gridHtml.includes('>▸</button>'))
-  assert.ok(gridHtml.includes('class="group-open-area" data-open-group="db:group-demo" data-target-type="group"'))
-  assert.ok(gridHtml.includes('group-stack-av'))
+  // 无最外层静态分区小标题；「群聊」与「独立 Bot」直接按同规格一级折叠行平级排在最外层
+  assert.ok(gridHtml.includes('s1-wrap'))
+  assert.equal(gridHtml.includes('section-kicker'), false)
+  assert.equal(gridHtml.includes('chats-kicker'), false)
+  assert.equal(gridHtml.includes('s1-section-block'), false)
+  assert.equal(gridHtml.includes('自定义分组'), false)
+  assert.equal(gridHtml.includes('<span>独立 Bot</span><span>1 位</span>'), false)
+  assert.ok(gridHtml.includes('group-row-head s1-row-head chats-parent-head'))
+  assert.ok(gridHtml.includes(`<span class="group-glyph s1-glyph chat-parent-glyph">${S1_ICONS.chatGroup}</span>`))
+  assert.ok(gridHtml.includes('<span class="group-name s1-group-name">群聊</span>'))
+  assert.ok(gridHtml.includes('<span class="group-count s1-count">1</span>'))
+  assert.ok(gridHtml.includes('<span class="group-name s1-group-name">独立 Bot</span>'))
+  assert.equal(gridHtml.includes('chat-children-wrap'), false)
+  assert.equal((gridHtml.match(/>群聊</g) || []).length, 1)
+  assert.equal(gridHtml.includes('Orca 群聊'), false)
+  assert.ok(gridHtml.includes(`data-group="${CHATS_PARENT_COLLAPSE_KEY}"`))
+  assert.ok(gridHtml.includes('data-toggle-chat-parent="1" role="button" tabindex="0" aria-expanded="true"'))
+  assert.ok(gridHtml.includes('class="chat-children-list"'))
+  assert.ok(gridHtml.includes('chat-child-head s1-native-wrap selected'))
+  assert.ok(gridHtml.includes('data-toggle-chat-child="db:group-demo" role="button" tabindex="0" aria-expanded="true"'))
+  assert.ok(gridHtml.includes(`class="drag-handle" draggable="true" data-drag-group="${CHATS_PARENT_COLLAPSE_KEY}"`))
+  assert.ok(gridHtml.includes('chevron-icon'))
+  assert.ok(gridHtml.includes(S1_ICONS.chevron))
+  assert.ok(gridHtml.includes('data-open-group="db:group-demo" data-target-type="group"'))
+  assert.ok(gridHtml.includes('<span>进群聊</span>'))
+  assert.ok(gridHtml.includes(S1_ICONS.arrowUpRight))
+  assert.ok(gridHtml.includes('avatar-stack'))
   assert.ok(gridHtml.includes('示例项目团队开发者：示例任务已完成'))
-  assert.ok(gridHtml.includes('进群聊 ↗'))
   assert.equal(gridHtml.includes('左侧栏打开'), false)
+  assert.equal(gridHtml.includes('👥'), false)
+  assert.equal(gridHtml.includes('🤖'), false)
+  assert.equal(gridHtml.includes('🎬'), false)
   assert.ok(gridHtml.includes('data-open-bot="b1" data-target-type="bot"'))
+  assert.ok(gridHtml.includes('pulse-dot waiting'))
   assert.ok(gridHtml.includes('1 等你'))
-  assert.ok(gridHtml.includes('1 运行'))
-  assert.ok(gridHtml.includes('bot-grid'))
-  assert.ok(gridHtml.includes('<div class="card-name"><span>示例项目团队设计师</span></div>'))
-  assert.ok(gridHtml.includes('<div class="card-name"><span>示例项目团队开发者</span></div>'))
+  assert.ok(gridHtml.includes('1 运行中'))
+  assert.ok(gridHtml.includes('全部空闲'))
+  assert.ok(gridHtml.includes('bot-grid s1-members'))
+  assert.ok(gridHtml.includes('<div class="card-name bot-name s1-member-name"><span>示例项目团队设计师</span></div>'))
+  assert.ok(gridHtml.includes('<div class="card-name bot-name s1-member-name"><span>示例项目团队开发者</span></div>'))
   assert.equal(gridHtml.includes('示例项目团队…'), false)
   assert.ok(gridHtml.includes('title="示例项目团队设计师：设计示例页面"'))
   assert.ok(gridHtml.includes('class="avatar-img"'))
@@ -206,12 +240,38 @@ test('renders Plan A group header, 2-line grid names, list view, real avatars, c
   assert.ok(gridHtml.includes('data-chats-bot="b3"'))
   assert.ok(gridHtml.includes('>.42</span>'))
 
-  // Switch to compact list view — Plan A header stays consistent
+  // 12 款分组线性 SVG 图标库与语义映射（彻底 0 廉价 Emoji）
+  assert.equal(GROUP_ICONS.length, 12)
+  assert.deepEqual(
+    GROUP_ICONS.map((i) => i.id),
+    ['globe', 'code', 'layers', 'users', 'sparkles', 'target', 'terminal', 'folder', 'bolt', 'shield', 'palette', 'database']
+  )
+  assert.equal(renderGroupGlyphInnerHtml({ name: '公共', icon: '👥', source: 'custom' }), S1_ICONS.globe)
+  assert.equal(renderGroupGlyphInnerHtml({ name: '开发相关', icon: '👥', source: 'custom' }), S1_ICONS.code)
+  assert.equal(renderGroupGlyphInnerHtml({ name: '其他分组', icon: '', source: 'custom' }), S1_ICONS.layers)
+  assert.equal(renderGroupGlyphInnerHtml({ name: '独立 Bot', icon: '🤖', kind: 'solo' }), S1_ICONS.bot)
+  assert.equal(resolveGroupIconId({ name: '安全审计', icon: 'shield', source: 'custom' }), 'shield')
+  assert.equal(renderGroupGlyphInnerHtml({ name: '常用群组', icon: '📌', source: 'custom' }).includes('📌'), false)
+  assert.ok(renderGroupGlyphInnerHtml({ name: '常用群组', icon: '📌', source: 'custom' }).includes('<svg'))
+
+  const popoverHtml = renderIconPopoverHtml('palette')
+  assert.equal((popoverHtml.match(/data-pick-icon="/g) || []).length, 12)
+  assert.ok(popoverHtml.includes('class="icon-opt active"\n        data-pick-icon="palette"'))
+
+  // Switch to compact list view — top-level 群聊 collapsible row stays consistent
   state.view = 'list'
   state.collapsed = {}
   const listHtml = renderSectionsHtml(sections, state)
-  assert.ok(listHtml.includes('group-header-a selected'))
-  assert.ok(listHtml.includes('>▾</button>'))
+  assert.ok(listHtml.includes('chat-child-head s1-native-wrap selected'))
+  assert.ok(listHtml.includes('group-row-head s1-row-head chats-parent-head'))
+  assert.ok(listHtml.includes(`<span class="group-glyph s1-glyph chat-parent-glyph">${S1_ICONS.chatGroup}</span>`))
+  assert.ok(listHtml.includes('<span class="group-name s1-group-name">群聊</span>'))
+  assert.ok(listHtml.includes('<span class="group-count s1-count">1</span>'))
+  assert.equal(listHtml.includes('section-kicker'), false)
+  assert.equal(listHtml.includes('chats-kicker'), false)
+  assert.equal(listHtml.includes('chat-children-wrap'), false)
+  assert.equal((listHtml.match(/>群聊</g) || []).length, 1)
+  assert.equal(listHtml.includes('Orca 群聊'), false)
   assert.ok(listHtml.includes('data-open-group="db:group-demo"'))
   assert.ok(listHtml.includes('bot-list'))
   assert.ok(listHtml.includes('示例项目团队设计师'))
@@ -223,12 +283,12 @@ test('renders Plan A group header, 2-line grid names, list view, real avatars, c
     state
   )
   assert.ok(unsyncedHtml.includes('左侧栏打开'))
-  assert.equal(unsyncedHtml.includes('进群聊 ↗'), false)
+  assert.equal(unsyncedHtml.includes('<span>进群聊</span>'), false)
 
   // Status pills & host selector
   const pillsHtml = renderStatusPillsHtml(SAMPLE_SNAPSHOT.counts, 'waiting')
   assert.ok(pillsHtml.includes('全部 3'))
-  assert.ok(pillsHtml.includes('pill active" data-status="waiting"'))
+  assert.ok(pillsHtml.includes('status-pill pill active" data-status="waiting"'))
 
   const hostsHtml = renderHostOptionsHtml(SAMPLE_SNAPSHOT.hosts, '192.0.2.42')
   assert.ok(hostsHtml.includes('192.0.2.42 (1)'))
@@ -244,17 +304,45 @@ test('renders Plan A group header, 2-line grid names, list view, real avatars, c
   assert.equal(drawerHtml.includes('bot-group-member-leaked-1'), false)
   assert.ok(drawerHtml.includes('已完成处理'))
 
-  // Group manager (shows both Orca DB groups and custom groups)
+  // 新版「群组管理」弹窗：改名 群聊 (1) · 只读同步（默认折叠）、线性图标选择器、行内校验、成员归属、0 廉价 Emoji
   const mgrHtml = renderManagerHtml(
     SAMPLE_SNAPSHOT.customGroups,
     [...SAMPLE_SNAPSHOT.groups[0].bots, ...SAMPLE_SNAPSHOT.soloBots],
     SAMPLE_SNAPSHOT,
-    state.avatarCache
+    state.avatarCache,
+    'group-custom',
+    null,
+    'all',
+    { createError: '请输入新分组名称', readonlyExpanded: false }
   )
-  assert.ok(mgrHtml.includes('Orca 已有群组'))
-  assert.ok(mgrHtml.includes('示例项目团队'))
-  assert.ok(mgrHtml.includes('常用群组'))
-  assert.ok(mgrHtml.includes('member-chip assigned'))
+  assert.ok(mgrHtml.includes('群聊 (1)'))
+  assert.ok(mgrHtml.includes('只读同步'))
+  assert.equal(mgrHtml.includes('Orca 已有群组'), false)
+  assert.ok(mgrHtml.includes('readonly-chats-footer"'))
+  assert.ok(mgrHtml.includes('aria-expanded="false"'))
+  assert.ok(mgrHtml.includes('create-input manager-create-input is-error'))
+  assert.ok(mgrHtml.includes('请输入新分组名称'))
+  assert.ok(mgrHtml.includes('data-mgr-icon-trigger="group-custom"'))
+  assert.ok(mgrHtml.includes('filter-segmented'))
+  assert.ok(mgrHtml.includes('member-card mgr-member-card member-chip selected assigned'))
+  assert.ok(mgrHtml.includes('已在本组'))
+  assert.ok(mgrHtml.includes('未分组'))
+  assert.equal(mgrHtml.includes('👥'), false)
+  assert.equal(mgrHtml.includes('📌'), false)
+
+  // 左下角只读群聊展开态
+  const mgrExpanded = renderManagerHtml(
+    SAMPLE_SNAPSHOT.customGroups,
+    [...SAMPLE_SNAPSHOT.groups[0].bots, ...SAMPLE_SNAPSHOT.soloBots],
+    SAMPLE_SNAPSHOT,
+    state.avatarCache,
+    'group-custom',
+    null,
+    'all',
+    { readonlyExpanded: true }
+  )
+  assert.ok(mgrExpanded.includes('readonly-chats-footer open'))
+  assert.ok(mgrExpanded.includes('aria-expanded="true"'))
 })
 
 test('targets the exact node and only forwards the home folder for a paired Bot card', () => {
@@ -413,6 +501,135 @@ test('renders avatar placeholders with avatarKey, deduplicates list view with se
   const orderedSections = getVisibleSections(multiSnap, { ...createInitialPanelState('grid'), snapshot: multiSnap, groupOrder: reordered })
   assert.deepEqual(orderedSections.map((s) => s.id), ['db:group-demo', 'cg-1', 'solo-bots'])
   const dragHtml = renderSectionsHtml(orderedSections, { ...createInitialPanelState('grid'), loading: false, snapshot: multiSnap, groupOrder: reordered })
-  assert.ok(dragHtml.includes('data-drag-group="db:group-demo"'))
+  assert.ok(dragHtml.includes(`data-drag-group="${CHATS_PARENT_COLLAPSE_KEY}"`))
   assert.ok(dragHtml.includes('data-drag-group="cg-1"'))
+  assert.equal(dragHtml.includes('自定义分组'), false)
+  assert.ok(dragHtml.indexOf(`data-group="${CHATS_PARENT_COLLAPSE_KEY}"`) < dragHtml.indexOf('data-group="cg-1"'))
+})
+
+test('renders flat top-level custom groups and equal-weight 群聊 collapsible row (section collapse, child list, member expand, idle/runtime status, free reordering)', () => {
+  const b1 = SAMPLE_SNAPSHOT.groups[0].bots[0]
+  const b2 = SAMPLE_SNAPSHOT.groups[0].bots[1]
+  const b3 = SAMPLE_SNAPSHOT.soloBots[0]
+  const b4 = { ...b3, id: 'b4', name: '前端成员', status: 'idle', roleLabel: '前端' }
+  const b5 = { ...b3, id: 'b5', name: '后端成员', status: 'idle', roleLabel: '后端' }
+  const snap = {
+    ...SAMPLE_SNAPSHOT,
+    bots: [b1, b2, b3, b4, b5],
+    soloBots: [],
+    groups: [
+      { id: 'cg-public', name: '公共', icon: 'globe', source: 'custom', botIds: ['b1', 'b3'], bots: [b1, b3], counts: { all: 2, waiting: 0, working: 1, idle: 1, paused: 0 } },
+      { id: 'cg-dev', name: '开发相关', icon: 'code', source: 'custom', botIds: ['b4', 'b5'], bots: [b4, b5], counts: { all: 2, waiting: 0, working: 0, idle: 2, paused: 0 } },
+      {
+        ...SAMPLE_SNAPSHOT.groups[0],
+        id: 'db:workshop',
+        name: '一号工坊群',
+        icon: '👥',
+        bots: [b1, b2, b3, b4, b5]
+      },
+      {
+        ...SAMPLE_SNAPSHOT.groups[0],
+        id: 'db:sync',
+        name: '联调群',
+        icon: '👥',
+        bots: [b1, b4, b5]
+      }
+    ]
+  }
+
+  // ① 「群聊」一级行折叠态：无最外层「自定义分组」小标题，「公共」「开发相关」「群聊」平级同规格排在最外层，右侧展示聚合去重运行态（1 等你 + 1 运行中）
+  const parentCollapsedState = {
+    ...createInitialPanelState('grid'),
+    loading: false,
+    snapshot: snap,
+    collapsed: { 'cg-public': true, 'cg-dev': false, [CHATS_PARENT_COLLAPSE_KEY]: true }
+  }
+  assert.equal(isChatParentOpen(parentCollapsedState.collapsed), false)
+  const sections = getVisibleSections(snap, parentCollapsedState)
+  const collapsedHtml = renderSectionsHtml(sections, parentCollapsedState)
+  assert.equal(collapsedHtml.includes('自定义分组'), false)
+  assert.equal(collapsedHtml.includes('section-kicker'), false)
+  assert.equal(collapsedHtml.includes('s1-section-block'), false)
+  assert.ok(collapsedHtml.includes('<span class="group-name s1-group-name">公共</span><span class="group-count s1-count">2</span>'))
+  assert.ok(collapsedHtml.includes('<span class="group-name s1-group-name">开发相关</span><span class="group-count s1-count">2</span>'))
+  assert.ok(collapsedHtml.includes('group-row-head s1-row-head chats-parent-head" data-toggle-chat-parent="1" role="button" tabindex="0" aria-expanded="false"'))
+  assert.ok(collapsedHtml.includes(`<span class="group-glyph s1-glyph chat-parent-glyph">${S1_ICONS.chatGroup}</span>`))
+  assert.ok(collapsedHtml.includes('<span class="group-name s1-group-name">群聊</span><span class="group-count s1-count">2</span>'))
+  assert.equal((collapsedHtml.match(/>群聊</g) || []).length, 1)
+  assert.equal(collapsedHtml.includes('chat-children-wrap'), false)
+  assert.equal(collapsedHtml.includes('Orca 群聊'), false)
+  assert.ok(collapsedHtml.includes('s1-chat-parent-group collapsed'))
+  assert.equal(collapsedHtml.includes('chat-children-list'), false)
+  assert.equal(collapsedHtml.includes('一号工坊群'), false)
+  assert.ok(collapsedHtml.includes('1 等你'))
+  assert.ok(collapsedHtml.includes('1 运行中'))
+
+  // ①-b 全部空闲时，「群聊」一级折叠行右侧与自定义分组一致展示「全部空闲」
+  const idleOnlySnap = {
+    ...snap,
+    groups: [
+      {
+        ...SAMPLE_SNAPSHOT.groups[0],
+        id: 'db:idle-chat',
+        name: '归档群',
+        bots: [b4, b5]
+      }
+    ]
+  }
+  const idleCollapsedState = {
+    ...createInitialPanelState('grid'),
+    loading: false,
+    snapshot: idleOnlySnap,
+    collapsed: { [CHATS_PARENT_COLLAPSE_KEY]: true }
+  }
+  const idleHtml = renderSectionsHtml(getVisibleSections(idleOnlySnap, idleCollapsedState), idleCollapsedState)
+  assert.ok(idleHtml.includes('<span class="group-name s1-group-name">群聊</span><span class="group-count s1-count">1</span>'))
+  assert.ok(idleHtml.includes('<span class="s1-idle-status idle-status">全部空闲</span>'))
+
+  // ①-c 全部一级分组平级支持任意穿插排序（如将「群聊」排在「公共」与「开发相关」之间）
+  const interleavedOrder = ['cg-public', CHATS_PARENT_COLLAPSE_KEY, 'cg-dev']
+  const interleavedHtml = renderSectionsHtml(sections, { ...parentCollapsedState, groupOrder: interleavedOrder })
+  const idxPublic = interleavedHtml.indexOf('data-group="cg-public"')
+  const idxChats = interleavedHtml.indexOf(`data-group="${CHATS_PARENT_COLLAPSE_KEY}"`)
+  const idxDev = interleavedHtml.indexOf('data-group="cg-dev"')
+  assert.ok(idxPublic >= 0 && idxChats > idxPublic && idxDev > idxChats)
+
+  // ② 「群聊」一级行展开态：列出具体群聊行（叠层头像 + 摘要 + 常驻进群聊 ↗），默认不铺开成员卡片
+  const parentExpandedState = {
+    ...createInitialPanelState('grid'),
+    loading: false,
+    snapshot: snap,
+    collapsed: { 'cg-public': true, 'cg-dev': true }
+  }
+  assert.equal(isChatParentOpen(parentExpandedState.collapsed), true)
+  assert.equal(isChatChildOpen(parentExpandedState.collapsed, 'db:workshop'), false)
+  const expandedHtml = renderSectionsHtml(sections, parentExpandedState)
+  assert.ok(expandedHtml.includes('group-row-head s1-row-head chats-parent-head" data-toggle-chat-parent="1" role="button" tabindex="0" aria-expanded="true"'))
+  assert.ok(expandedHtml.includes('chat-children-list'))
+  assert.equal(expandedHtml.includes('chat-children-wrap'), false)
+  assert.ok(expandedHtml.includes('一号工坊群'))
+  assert.ok(expandedHtml.includes('联调群'))
+  assert.ok(expandedHtml.includes('class="stack-more" style="width:25px;height:25px;">+2</span>'))
+  assert.ok(expandedHtml.includes('data-open-group="db:workshop"'))
+  assert.ok(expandedHtml.includes('data-open-group="db:sync"'))
+  assert.equal(expandedHtml.includes('chat-child-members'), false)
+
+  // ③ 点击具体群聊行展开成员卡片，另一群聊仍收拢，进群聊按钮常驻可用
+  const deepExpandedState = {
+    ...parentExpandedState,
+    collapsed: { 'cg-public': true, 'cg-dev': true, 'db:workshop': false }
+  }
+  assert.equal(isChatChildOpen(deepExpandedState.collapsed, 'db:workshop'), true)
+  assert.equal(isChatChildOpen(deepExpandedState.collapsed, 'db:sync'), false)
+  const deepHtml = renderSectionsHtml(sections, deepExpandedState)
+  assert.ok(deepHtml.includes('chat-child-members'))
+  assert.ok(deepHtml.includes('data-open-bot="b1"'))
+  assert.ok(deepHtml.includes('data-open-group="db:workshop"'))
+  assert.equal(deepHtml.includes('👥'), false)
+
+  // 群组筛选器支持 'chats' 聚合筛选全部群聊
+  const chatsOnly = getVisibleSections(snap, { ...parentExpandedState, groupFilter: 'chats' })
+  assert.deepEqual(chatsOnly.map((s) => s.id), ['db:workshop', 'db:sync'])
+  const optsHtml = renderGroupFilterOptionsHtml(snap, 'chats')
+  assert.ok(optsHtml.includes('<option value="chats" selected>群聊 (2)</option>'))
 })
