@@ -76,7 +76,8 @@ async function defaultRunOrcaCli(args: string[], timeoutMs = CLI_TIMEOUT_MS): Pr
   const { stdout } = await execFileAsync(executable, args, {
     timeout: timeoutMs,
     maxBuffer: 4 * 1024 * 1024,
-    env: process.env
+    env: process.env,
+    windowsHide: true
   })
   return stdout
 }
@@ -196,6 +197,10 @@ function getCandidateMascotAssetDirs(): string[] {
       join(home, 'Applications', 'Orca.app', 'Contents', 'Resources', 'app.asar.unpacked', 'out', 'renderer', 'assets'),
       join(home, 'Downloads', 'Orca 2.app', 'Contents', 'Resources', 'app.asar.unpacked', 'out', 'renderer', 'assets'),
       join(home, 'Downloads', 'Orca.app', 'Contents', 'Resources', 'app.asar.unpacked', 'out', 'renderer', 'assets')
+    )
+  } else if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+    dirs.push(
+      join(process.env.LOCALAPPDATA, 'Programs', 'orca', 'resources', 'app.asar.unpacked', 'out', 'renderer', 'assets')
     )
   }
   return dirs

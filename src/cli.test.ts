@@ -51,10 +51,10 @@ test('selects an executable override, the running Mac bundle, then PATH without 
 })
 
 test('preserves other platforms and distinguishes launch failures from a running CLI error', async () => {
-  for (const platform of ['linux', 'win32']) {
-    assert.equal(await resolveOrcaCli({ platform, command: 'custom-orca' }), 'custom-orca')
-    assert.equal(await resolveOrcaCli({ platform, resourcesPath: '/example/Resources' }), 'orca')
-  }
+  assert.equal(await resolveOrcaCli({ platform: 'linux', command: 'custom-orca' }), 'custom-orca')
+  assert.equal(await resolveOrcaCli({ platform: 'linux', resourcesPath: '/example/Resources' }), 'orca')
+  assert.equal(await resolveOrcaCli({ platform: 'win32', command: 'custom-orca' }), 'custom-orca')
+  assert.equal(await resolveOrcaCli({ platform: 'win32', resourcesPath: '/example/Resources' }), 'orca.exe')
   for (const code of ['ENOENT', 'EACCES', 'ENOTDIR', 'ENOEXEC']) assert.ok(isCliUnavailable({ code }))
   for (const code of [1, 127, 'ETIMEDOUT', 'runtime_unavailable']) assert.equal(isCliUnavailable({ code }), false)
 })

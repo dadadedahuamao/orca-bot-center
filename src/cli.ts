@@ -1,6 +1,6 @@
 import { constants } from 'node:fs'
 import { access, stat } from 'node:fs/promises'
-import { posix } from 'node:path'
+import { posix, win32 } from 'node:path'
 
 interface CliContext {
   platform: string
@@ -9,6 +9,41 @@ interface CliContext {
   workerEntry?: string
   execPath?: string
   path?: string
+  localAppData?: string
+  userProfile?: string
+}
+
+function* winCandidates(ctx: CliContext, command: string) {
+  if (command) {
+    if (win32.isAbsolute(command)) {
+      if (command.toLowerCase().endsWith('.cmd')) {
+        yield command.slice(0, -4) + '.exe'
+      }
+      yield command
+    } else if (!command.includes('\\') && !command.includes('/')) {
+      for (const dir of (ctx.path ?? '').split(';')) {
+        const clean = dir.trim()
+        if (clean && win32.isAbsolute(clean)) {
+          yield win32.join(clean, command.toLowerCase().endsWith('.exe') ? command : `${command}.exe`)
+        }
+      }
+    }
+  }
+  if (ctx.resourcesPath && win32.isAbsolute(ctx.resourcesPath)) {
+    yield win32.join(ctx.resourcesPath, 'bin', 'orca.exe')
+  }
+  if (ctx.localAppData && win32.isAbsolute(ctx.localAppData)) {
+    yield win32.join(ctx.localAppData, 'Programs', 'orca', 'resources', 'bin', 'orca.exe')
+  }
+  if (ctx.userProfile && win32.isAbsolute(ctx.userProfile)) {
+    yield win32.join(ctx.userProfile, '.local', 'bin', 'orca.exe')
+  }
+  for (const dir of (ctx.path ?? '').split(';')) {
+    const clean = dir.trim()
+    if (clean && win32.isAbsolute(clean)) {
+      yield win32.join(clean, 'orca.exe')
+    }
+  }
 }
 
 function* onPath(command: string, path: string | undefined) {
@@ -54,9 +89,25 @@ export async function resolveOrcaCli(ctx: CliContext = {
   resourcesPath: (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath,
   workerEntry: process.argv[1],
   execPath: process.execPath,
-  path: process.env.PATH
+  path: process.env.PATH,
+  localAppData: process.env.LOCALAPPDATA,
+  userProfile: process.env.USERPROFILE
 }): Promise<string> {
   const command = ctx.command?.trim() ?? ''
+  if (ctx.platform === 'win32') {
+    const seen = new Set<string>()
+    for (const file of winCandidates(ctx, command)) {
+      const key = file.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      try {
+        if ((await stat(file)).isFile()) return file
+      } catch {
+        // 尝试下一个候选路径
+      }
+    }
+    return command && !command.toLowerCase().endsWith('.cmd') ? command : 'orca.exe'
+  }
   if (ctx.platform !== 'darwin') return command || 'orca'
 
   const seen = new Set<string>()
