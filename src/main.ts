@@ -5,7 +5,7 @@
 import { execFile } from 'node:child_process'
 import { access, open, readdir, readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { extname, isAbsolute, join } from 'node:path'
+import { dirname, extname, isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
 import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { isCliUnavailable, resolveOrcaCli } from './cli'
@@ -83,6 +83,16 @@ export interface WorkerDeps {
   now: () => number
   enablePolling?: boolean
   remoteTimeoutMs?: number
+  /** 切会话/进群聊后是否自动保持右侧栏展开并停留在 Bot 指挥台（真实环境默认开启）。 */
+  keepPanelOpenOnSwitch?: boolean
+  /** 切会话后保活重试延时序列（毫秒），默认 [120, 450]。 */
+  keepPanelOpenDelaysMs?: readonly number[]
+  /** 切会话后事件协同保活保护窗口时长（毫秒），默认 1800。 */
+  keepPanelOpenWindowMs?: number
+  /** 动态覆盖插件 ID（未指定时自动从环境变量或 orca-plugin.json 解析）。 */
+  pluginId?: string
+  /** 动态覆盖面板 ID（默认 command-center）。 */
+  panelId?: string
 }
 
 async function defaultRunOrcaCli(args: string[], timeoutMs = CLI_TIMEOUT_MS): Promise<string> {
@@ -442,17 +452,84 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
   }
 
   const deps: WorkerDeps = { ...DEFAULT_DEPS, ...overrides }
+  const keepPanelOpenEnabled = overrides?.keepPanelOpenOnSwitch ?? (deps.enablePolling !== false)
+  const keepPanelOpenDelaysMs = deps.keepPanelOpenDelaysMs ?? [120, 450]
+  const keepPanelOpenWindowMs = deps.keepPanelOpenWindowMs ?? 1800
   const disposables: Disposable[] = []
   const liveSignals = new Map<string, LiveAgentSignal>()
   const avatarRegistry = new Map<string, AvatarRegistryEntry>()
 
   let cachedSnapshot: BotsSnapshot | null = null
   let inFlightSnapshot: Promise<BotsSnapshot> | null = null
-  let cachedPluginKey = 'local.bot-command-center'
+  let resolvedPluginId = (deps.pluginId || process.env.ORCA_PLUGIN_ID || 'bot-command-center').trim() || 'bot-command-center'
+  let resolvedPanelId = (deps.panelId || 'command-center').trim() || 'command-center'
+  let cachedPluginKey = (process.env.ORCA_PLUGIN_KEY || `local.${resolvedPluginId}`).trim()
+  let manifestChecked = Boolean(deps.pluginId)
   let panelVisible = false
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let disposed = false
+  let inFlightOpenPanel: Promise<boolean> | null = null
+  let lastPanelOpenAttemptOk = false
+  let lastPanelOpenAt = 0
+  let keepOpenDeadline = 0
+  let keepOpenSeq = 0
+  const keepOpenTimers = new Set<ReturnType<typeof setTimeout>>()
+
+  function clearKeepOpenTimers(): void {
+    for (const timer of keepOpenTimers) {
+      clearTimeout(timer)
+    }
+    keepOpenTimers.clear()
+  }
+
+  function scheduleTimer(delayMs: number, fn: () => void): void {
+    const timer = setTimeout(() => {
+      keepOpenTimers.delete(timer)
+      if (!disposed) fn()
+    }, Math.max(0, delayMs))
+    const timerWithUnref = timer as unknown as { unref?: () => void }
+    if (typeof timerWithUnref?.unref === 'function') {
+      timerWithUnref.unref()
+    }
+    keepOpenTimers.add(timer)
+  }
+
+  async function ensurePluginIdentity(): Promise<{ pluginId: string; panelId: string }> {
+    if (manifestChecked) {
+      return { pluginId: resolvedPluginId, panelId: resolvedPanelId }
+    }
+    manifestChecked = true
+    const candidates: string[] = []
+    const entryScript = process.argv[1]
+    if (entryScript) {
+      const dir = dirname(entryScript)
+      candidates.push(join(dir, 'orca-plugin.json'), join(dir, '..', 'orca-plugin.json'))
+    }
+    for (const manifestPath of candidates) {
+      try {
+        const raw = await readFile(manifestPath, 'utf8')
+        const parsed = JSON.parse(raw) as {
+          id?: unknown
+          contributes?: { panels?: { id?: unknown }[] }
+        }
+        if (typeof parsed?.id === 'string' && parsed.id.trim()) {
+          resolvedPluginId = parsed.id.trim()
+          if (!process.env.ORCA_PLUGIN_KEY) {
+            cachedPluginKey = `local.${resolvedPluginId}`
+          }
+        }
+        const firstPanelId = parsed?.contributes?.panels?.[0]?.id
+        if (typeof firstPanelId === 'string' && firstPanelId.trim()) {
+          resolvedPanelId = firstPanelId.trim()
+        }
+        break
+      } catch {
+        // 忽略不可读路径，继续回退默认值
+      }
+    }
+    return { pluginId: resolvedPluginId, panelId: resolvedPanelId }
+  }
 
   async function fetchRawBots() {
     let jsonOut
@@ -782,6 +859,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
     try {
       const result = await orca.host.call('workspace.open', { workspaceId })
       if (result?.opened !== true) throw new Error('桌面端未确认打开工作区')
+      scheduleKeepPanelOpen()
       return { ok: true, targetType: 'bot', workspaceId }
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err)
@@ -899,6 +977,9 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
             : `本机未确认聚焦「${botName}」的会话，请从左侧边栏打开后重试。`
         }
       }
+      if (!host) {
+        scheduleKeepPanelOpen()
+      }
       return {
         ok: true, targetType, chatId: targetChatId,
         ...(host ? { message: `已在远端节点 ${host} 的 Orca 窗口聚焦指定会话。` } : {})
@@ -982,6 +1063,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
     // Strictly refuse to fall back to any member bot or `bot-group-member-*` proxy session on failure.
     try {
       await orca.host.call('workspace.open', { workspaceId: workspaceSelector })
+      scheduleKeepPanelOpen()
       return {
         ok: true,
         targetType: 'group',
@@ -1226,48 +1308,106 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
 
   disposables.push(
     orca.panels.handle('bots.panelVisibility', async (input) => {
-      panelVisible = Boolean(input?.visible)
+      const nextVisible = Boolean(input?.visible)
+      panelVisible = nextVisible
+      if (!nextVisible && keepPanelOpenEnabled && keepOpenDeadline > deps.now()) {
+        const seq = keepOpenSeq
+        scheduleTimer(60, () => {
+          if (seq !== keepOpenSeq || keepOpenDeadline <= deps.now()) return
+          void openCommandCenterPanel()
+        })
+      }
       return { ok: true as const }
     })
   )
 
   async function openCommandCenterPanel(): Promise<boolean> {
-    const tryOpen = async (pluginKey: string): Promise<boolean> => {
-      try {
-        const out = await deps.runOrcaCli(['plugin', 'open', pluginKey, '--panel', 'command-center', '--json'], 3000)
-        const parsed = JSON.parse(out) as { ok?: boolean }
-        return parsed?.ok === true
-      } catch {
-        return false
-      }
-    }
+    if (disposed) return false
+    if (inFlightOpenPanel) return inFlightOpenPanel
 
-    if (await tryOpen(cachedPluginKey)) {
-      panelVisible = true
-      return true
-    }
-
-    // 若非 local 发布者安装，则动态查找已安装的 *.bot-command-center 插件键并重试一次
-    try {
-      const listOut = await deps.runOrcaCli(['plugin', 'list', '--json'], 3000)
-      const parsed = JSON.parse(listOut) as { ok?: boolean; result?: { plugins?: { pluginKey?: string }[] } }
-      const matched = parsed?.result?.plugins?.find(
-        (p) => typeof p?.pluginKey === 'string' && p.pluginKey.endsWith('.bot-command-center') && p.pluginKey !== cachedPluginKey
-      )
-      if (matched?.pluginKey) {
-        cachedPluginKey = matched.pluginKey
-        if (await tryOpen(cachedPluginKey)) {
-          panelVisible = true
-          return true
+    inFlightOpenPanel = (async () => {
+      const { pluginId, panelId } = await ensurePluginIdentity()
+      const tryOpen = async (pluginKey: string): Promise<boolean> => {
+        try {
+          const out = await deps.runOrcaCli(['plugin', 'open', pluginKey, '--panel', panelId, '--json'], 3000)
+          const parsed = JSON.parse(out) as { ok?: boolean }
+          return parsed?.ok === true
+        } catch {
+          return false
         }
       }
-    } catch {
-      // 无桌面窗口或测试环境静默忽略
+
+      if (await tryOpen(cachedPluginKey)) {
+        panelVisible = true
+        lastPanelOpenAttemptOk = true
+        lastPanelOpenAt = deps.now()
+        return true
+      }
+
+      // 动态查找已安装的对应插件键（兼容 local.<id> 及任意发布者前缀 <publisher>.<id>）
+      try {
+        const listOut = await deps.runOrcaCli(['plugin', 'list', '--json'], 3000)
+        const parsed = JSON.parse(listOut) as {
+          ok?: boolean
+          result?: { plugins?: { pluginKey?: string; id?: string }[] }
+        }
+        const suffix = `.${pluginId}`
+        const matched = parsed?.result?.plugins?.find(
+          (p) =>
+            typeof p?.pluginKey === 'string' &&
+            p.pluginKey !== cachedPluginKey &&
+            (p.pluginKey.endsWith(suffix) || p.pluginKey === pluginId || p.id === pluginId)
+        )
+        if (matched?.pluginKey) {
+          cachedPluginKey = matched.pluginKey
+          if (await tryOpen(cachedPluginKey)) {
+            panelVisible = true
+            lastPanelOpenAttemptOk = true
+            lastPanelOpenAt = deps.now()
+            return true
+          }
+        }
+      } catch {
+        // 无桌面窗口或测试环境静默忽略
+      }
+      lastPanelOpenAttemptOk = false
+      return false
+    })()
+
+    try {
+      return await inFlightOpenPanel
+    } finally {
+      inFlightOpenPanel = null
     }
-    return false
+  }
+
+  /**
+   * 切换 Bot 会话 / 进群聊 / 历史会话后，自动保持右侧栏展开并停留在 Bot 指挥台面板。
+   * 采用首轮轻延时 + 二次兜底 + 保护窗口内事件协同，兼顾防竞态与防闪烁。
+   */
+  function scheduleKeepPanelOpen(): void {
+    if (!keepPanelOpenEnabled || disposed) return
+    clearKeepOpenTimers()
+    keepOpenSeq += 1
+    const seq = keepOpenSeq
+    keepOpenDeadline = deps.now() + keepPanelOpenWindowMs
+    lastPanelOpenAttemptOk = false
+
+    keepPanelOpenDelaysMs.forEach((delayMs, index) => {
+      scheduleTimer(delayMs, () => {
+        if (seq !== keepOpenSeq) return
+        if (index === 0 || !panelVisible || !lastPanelOpenAttemptOk) {
+          void openCommandCenterPanel()
+        }
+      })
+    })
   }
 
   async function hideRightSidebar(): Promise<boolean> {
+    // 用户主动点击状态栏收起时，立刻终止切会话保活保护窗口，不抢用户控制权
+    keepOpenDeadline = 0
+    keepOpenSeq += 1
+    clearKeepOpenTimers()
     try {
       const res = await orca.host.call('commands.run', { action: 'sidebar.right.toggle' })
       if (res?.ran === true) {
@@ -1301,6 +1441,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
   disposables.push(
     orca.events.on('agent.status.changed', (payload) => {
       liveSignals.set(payload.paneKey, {
+        paneKey: payload.paneKey,
         workspaceId: payload.workspaceId,
         title: payload.title,
         state: payload.state,
@@ -1313,6 +1454,15 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
   disposables.push(
     orca.events.on('workspace.changed', () => {
       scheduleRefresh()
+      if (keepPanelOpenEnabled && keepOpenDeadline > deps.now()) {
+        const seq = keepOpenSeq
+        if (!panelVisible || deps.now() - lastPanelOpenAt > 150) {
+          scheduleTimer(80, () => {
+            if (seq !== keepOpenSeq || keepOpenDeadline <= deps.now()) return
+            void openCommandCenterPanel()
+          })
+        }
+      }
     })
   )
 
@@ -1335,6 +1485,9 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
 
   activeCleanup = () => {
     disposed = true
+    keepOpenDeadline = 0
+    keepOpenSeq += 1
+    clearKeepOpenTimers()
     if (debounceTimer) {
       clearTimeout(debounceTimer)
       debounceTimer = null

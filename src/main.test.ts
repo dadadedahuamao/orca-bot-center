@@ -1422,3 +1422,315 @@ test('toggles opening the command-center panel and hiding the right sidebar when
 
   await worker.deactivate()
 })
+
+test('keeps right sidebar open on Bot Command Center after opening bot chat, history chat, or group chat with dynamic plugin key', async () => {
+  const pluginOpenCalls: string[][] = []
+  const host = mockHost({
+    results: {
+      'agents.list': { agents: [] },
+      'statusBar.update': { ok: true },
+      'workspace.open': { opened: true },
+      'commands.run': { ran: true }
+    }
+  })
+  const worker = await mountWorker({
+    default: (orca: OrcaWorkerApi) => activateWithDeps(orca, {
+      enablePolling: false,
+      keepPanelOpenOnSwitch: true,
+      keepPanelOpenDelaysMs: [15, 60],
+      keepPanelOpenWindowMs: 400,
+      pluginId: 'bot-command-center',
+      readLocalBotMeta: async () => ({ byId: new Map(), byName: new Map() }),
+      readMascotAssets: async () => new Map(),
+      readDbBotGroups: async () => [
+        {
+          id: 'db:workshop',
+          rawId: 'workshop',
+          name: '一号工坊群',
+          icon: 'chatGroup',
+          host: 'local',
+          folder: 'workshop',
+          folderWorkspaceId: 'ws-workshop',
+          memberKeys: ['bot-fe'],
+          memberSessions: [],
+          latestPreview: null,
+          latestAuthor: null,
+          lastActivityAt: null
+        }
+      ],
+      runOrcaCli: async (args) => {
+        if (args[0] === 'plugin' && args[1] === 'open') {
+          pluginOpenCalls.push(args)
+          if (args[2] === 'local.bot-command-center') return JSON.stringify({ ok: false })
+          return cliJson({ pluginKey: args[2], panelId: args[4] })
+        }
+        if (args[0] === 'plugin' && args[1] === 'list') {
+          return cliJson({ plugins: [{ pluginKey: 'team.bot-command-center', id: 'bot-command-center' }] })
+        }
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return cliJson({ bots: [{ id: 'bot-fe', name: '前端 江叙白', agent: 'claude' }] })
+        }
+        if (args[0] === 'bot' && args[1] === 'chats' && args[2] === 'open') {
+          return cliJson({ focused: true, chatId: args[3] })
+        }
+        if (args[0] === 'bot' && args[1] === 'chats') {
+          return cliJson({ chats: [{ id: 'chat-home', title: 'Home', home: true, closed: false }] })
+        }
+        return cliJson({ worktrees: [] })
+      }
+    }),
+    deactivate
+  }, { host })
+
+  // 1. 打开本机 Bot 会话后，自动动态解析非 local 前缀插件键并保持右侧栏展开
+  const resBot = await worker.request('bots.openChat', {
+    targetType: 'bot',
+    botId: 'bot-fe',
+    botName: '前端 江叙白',
+    host: 'local'
+  })
+  assert.equal(resBot.ok, true)
+  await new Promise((r) => setTimeout(r, 90))
+  assert.ok(pluginOpenCalls.some((c) => c[2] === 'team.bot-command-center' && c[4] === 'command-center'))
+
+  // 2. 保护窗口内若切工作区导致面板隐藏（panelVisibility=false），自动补发重开
+  const beforeVisibility = pluginOpenCalls.length
+  await worker.request('bots.panelVisibility', { visible: false })
+  await new Promise((r) => setTimeout(r, 95))
+  assert.ok(pluginOpenCalls.length > beforeVisibility)
+
+  // 3. 打开群聊后同样自动保持右侧栏展开在 Bot 指挥台
+  const beforeGroup = pluginOpenCalls.length
+  const resGroup = await worker.request('bots.openGroupChat', {
+    targetType: 'group',
+    groupId: 'db:workshop',
+    groupName: '一号工坊群'
+  })
+  assert.equal(resGroup.ok, true)
+  await new Promise((r) => setTimeout(r, 45))
+  assert.ok(pluginOpenCalls.length > beforeGroup)
+
+  await worker.deactivate()
+})
+
+test('aggregates cross-workspace active child workers (parentPaneKey / activity.childOf, multi-level, cycle-safe, proxy-seeded) and realtime paneKey signals into Bot status', async () => {
+  const feBot = {
+    id: 'bot-fe',
+    name: '前端 江叙白',
+    agent: 'claude',
+    paused: false,
+    specialty: '前端页面与交互',
+    host: 'local',
+    hostLabel: '本机',
+    chatsCount: 1,
+    hasHomeChat: true
+  }
+  const qaBot = {
+    id: 'bot-qa',
+    name: '测试 沈知秋',
+    agent: 'claude',
+    paused: false,
+    specialty: '自动化测试',
+    host: 'local',
+    hostLabel: '本机',
+    chatsCount: 1,
+    hasHomeChat: true
+  }
+
+  const dbGroups = parseDbBotGroups([
+    {
+      id: 'g-workshop',
+      record: JSON.stringify({
+        id: 'g-workshop',
+        name: '一号工坊群',
+        folderWorkspaceId: 'ws-workshop',
+        members: [
+          { botId: 'bot-fe', sessionId: 'bot-group-member-fe-001' },
+          { botId: 'bot-qa', sessionId: 'bot-group-member-qa-001' }
+        ]
+      })
+    }
+  ])
+
+  // 场景 A：前端 Bot 自身 Home 为 done，但其在项目工作区派出的子 Worker 正在 working（仅通过 activity.childOf 关联）
+  // 测试 Bot 自身 Home 为 done，但经两级子 Worker（proxy -> child1 done -> grandchild waiting）处于 waiting，且包含环路防死循环
+  const worktrees: WorktreeRecord[] = [
+    {
+      worktreeId: 'folder:fe-home',
+      bot: '前端 江叙白',
+      botHome: true,
+      hostId: 'local',
+      lastActivityAt: 1000,
+      agents: [
+        {
+          paneKey: 'structured-agent-session-fe-root:1',
+          parentPaneKey: null,
+          state: 'done',
+          conversationName: '前端 江叙白',
+          activity: { status: 'done', title: 'Home' },
+          updatedAt: 1000
+        }
+      ]
+    },
+    {
+      worktreeId: 'folder:qa-home',
+      bot: '测试 沈知秋',
+      botHome: true,
+      hostId: 'local',
+      lastActivityAt: 1000,
+      agents: [
+        {
+          paneKey: 'structured-agent-session-qa-root:1',
+          parentPaneKey: null,
+          state: 'done',
+          conversationName: '测试 沈知秋',
+          activity: { status: 'done', title: 'Home' },
+          updatedAt: 1000
+        }
+      ]
+    },
+    {
+      worktreeId: 'repo-1::E:/Project/github/orca-bot-center',
+      bot: null,
+      hostId: 'local',
+      lastActivityAt: 5000,
+      agents: [
+        {
+          paneKey: 'structured-agent-session-fe-child:2',
+          parentPaneKey: null,
+          state: 'working',
+          conversationName: '4 项打包落地 Bot 指挥台',
+          activity: {
+            status: 'working',
+            title: '4 项打包落地 Bot 指挥台',
+            childOf: 'structured-agent-session-fe-root:1'
+          },
+          updatedAt: 5000
+        },
+        // 一级子 Worker 源自群聊 proxy session，已 done
+        {
+          paneKey: 'structured-agent-session-qa-child1:2',
+          parentPaneKey: 'structured-agent-session-bot-group-member-qa-001:abc',
+          state: 'done',
+          activity: { status: 'done', title: '一级任务完成' },
+          updatedAt: 2000
+        },
+        // 二级孙 Worker 处于 waiting/blocked，应优先聚合为 waiting
+        {
+          paneKey: 'structured-agent-session-qa-grandchild:3',
+          parentPaneKey: 'structured-agent-session-qa-child1:2',
+          state: 'blocked',
+          activity: { status: 'waiting', title: '等待确认回归用例结果' },
+          updatedAt: 6000
+        },
+        // 环路节点（A <-> B），测试防环不死循环
+        {
+          paneKey: 'cycle-a',
+          parentPaneKey: 'cycle-b',
+          state: 'working',
+          activity: { status: 'working', title: '环路任务A' },
+          updatedAt: 9000
+        },
+        {
+          paneKey: 'cycle-b',
+          parentPaneKey: 'cycle-a',
+          state: 'working',
+          activity: { status: 'working', title: '环路任务B' },
+          updatedAt: 9000
+        }
+      ]
+    }
+  ]
+
+  const snap = buildBotsSnapshot({
+    rawBots: [feBot, qaBot],
+    localMetaById: new Map(),
+    localMetaByName: new Map(),
+    worktrees,
+    liveSignals: [],
+    dbGroups,
+    customGroups: [{ id: 'cg-dev', name: '开发相关', icon: 'code', botIds: ['local::bot-fe', 'local::bot-qa'] }],
+    now: 10000
+  })
+
+  const fe = snap.bots.find((b) => b.id === 'bot-fe')!
+  const qa = snap.bots.find((b) => b.id === 'bot-qa')!
+  assert.equal(fe.status, 'working')
+  assert.equal(fe.taskSummary, '4 项打包落地 Bot 指挥台')
+  assert.equal(qa.status, 'waiting')
+  assert.equal(qa.taskSummary, '等待确认回归用例结果')
+  assert.equal(snap.counts.working, 1)
+  assert.equal(snap.counts.waiting, 1)
+  assert.equal(snap.counts.idle, 0)
+  // 自定义分组与原生群聊统计均同步反映
+  assert.equal(snap.groups[0].counts.working, 1)
+  assert.equal(snap.groups[0].counts.waiting, 1)
+  assert.equal(snap.nativeGroups[0].counts.working, 1)
+  assert.equal(snap.nativeGroups[0].counts.waiting, 1)
+
+  const summary = formatStatusBarSummary(snap.counts)
+  assert.equal(summary.tone, 'warning')
+  assert.equal(summary.text, '1 等你 · 1 运行')
+
+  // 场景 B：worker 运行时收到子 Worker 的 agent.status.changed（按 paneKey 实时命中刷新）
+  let childState: 'done' | 'working' = 'done'
+  const host = mockHost({
+    results: {
+      'agents.list': { agents: [] },
+      'statusBar.update': { ok: true }
+    }
+  })
+  const worker = await mountWorker({
+    default: (orca: OrcaWorkerApi) => activateWithDeps(orca, {
+      enablePolling: false,
+      now: () => 20000,
+      readLocalBotMeta: async () => ({ byId: new Map(), byName: new Map() }),
+      readMascotAssets: async () => new Map(),
+      readDbBotGroups: async () => [],
+      runOrcaCli: async (args) => {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return cliJson({ bots: [{ id: 'bot-fe', name: '前端 江叙白', agent: 'claude' }] })
+        }
+        return cliJson({
+          worktrees: [
+            {
+              worktreeId: 'folder:fe-home',
+              bot: '前端 江叙白',
+              botHome: true,
+              hostId: 'local',
+              agents: [{ paneKey: 'fe-home-pane', state: 'done' }]
+            },
+            {
+              worktreeId: 'repo::child-ws',
+              bot: null,
+              hostId: 'local',
+              agents: [{ paneKey: 'fe-child-pane', parentPaneKey: 'fe-home-pane', state: childState }]
+            }
+          ]
+        })
+      }
+    }),
+    deactivate
+  }, { host })
+
+  const beforeSignal = await worker.request('bots.snapshot', { force: true })
+  assert.equal(beforeSignal.bots[0].status, 'idle')
+
+  // 仅通过子 Worker 的 paneKey 发来实时 working 信号（无 Bot 名称、无 botHome workspaceId）
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'repo::child-ws',
+    paneKey: 'fe-child-pane',
+    title: '正在执行跨工作区构建任务',
+    state: 'working',
+    receivedAt: 20000
+  })
+
+  const afterSignal = await worker.request('bots.snapshot', { force: true })
+  assert.equal(afterSignal.bots[0].status, 'working')
+  assert.equal(afterSignal.bots[0].taskSummary, '正在执行跨工作区构建任务')
+  assert.equal(afterSignal.counts.working, 1)
+  assert.equal((host.callsOf('statusBar.update').at(-1) as { text: string }).text, '1 个 Bot 工作中')
+
+  childState = 'done'
+  await worker.deactivate()
+})

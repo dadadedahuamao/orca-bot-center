@@ -40,10 +40,13 @@ export interface LocalBotMeta {
 }
 
 export interface WorktreeAgentRecord {
+  paneKey?: string | null
+  parentPaneKey?: string | null
+  sessionId?: string | null
   state?: string | null
   mainAgent?: { state?: string | null } | null
   conversationName?: string | null
-  activity?: { status?: string | null; title?: string | null } | null
+  activity?: { status?: string | null; title?: string | null; childOf?: string | null } | null
   updatedAt?: number | null
 }
 
@@ -69,6 +72,7 @@ export interface WorktreeRecord {
 }
 
 export interface LiveAgentSignal {
+  paneKey?: string | null
   title?: string | null
   workspaceId?: string | null
   state: 'working' | 'blocked' | 'waiting' | 'done'
@@ -616,11 +620,44 @@ export function deriveTaskSummary(params: {
   return spec || '暂无进行中的任务'
 }
 
+function matchesHostDomain(botHost: string, w: WorktreeRecord): boolean {
+  if (w.sourceHost && w.sourceHost !== botHost) return false
+  const envName = typeof w.environment?.name === 'string' ? w.environment.name.trim() : ''
+  const envId = typeof w.environment?.id === 'string' ? w.environment.id.trim() : ''
+  if (botHost === 'local') {
+    if (envName && envName !== 'local') return false
+    if (envId && envId !== 'local') return false
+    return !w.hostId || w.hostId === 'local'
+  }
+  if (envName === 'local' || envId === 'local') return false
+  if (envName || envId) {
+    if (envName !== botHost && envId !== botHost && `runtime:${envId}` !== botHost) return false
+    return !w.hostId || w.hostId === 'local' || w.hostId === botHost ||
+      (!!envId && (w.hostId === envId || w.hostId === `runtime:${envId}`))
+  }
+  return w.hostId === botHost || (w.sourceHost === botHost && (!w.hostId || w.hostId === 'local'))
+}
+
+function matchesProxySessionKey(paneKeyOrSession: string, proxySessionIds: ReadonlySet<string>): boolean {
+  if (!paneKeyOrSession || proxySessionIds.size === 0) return false
+  for (const sid of proxySessionIds) {
+    if (
+      paneKeyOrSession === sid ||
+      paneKeyOrSession.startsWith(`structured-agent-session-${sid}`) ||
+      paneKeyOrSession.includes(`-${sid}:`)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 export function inferBotStatus(
   bot: RawBotEntry,
   worktrees: readonly WorktreeRecord[],
   liveSignals: readonly LiveAgentSignal[],
-  now = Date.now()
+  now = Date.now(),
+  dbGroups: readonly ParsedDbGroup[] = []
 ): { status: BotStatus; unread: boolean; lastActivityAt: number | null; activeTaskTitle: string | null } {
   let unread = false
   let lastActivityAt: number | null = null
@@ -642,8 +679,44 @@ export function inferBotStatus(
   }
 
   const botWorktrees = worktrees.filter((w) => matchesBotWorktree(bot, w))
-
+  const botWorktreeSet = new Set(botWorktrees)
   const botWorktreeIds = new Set<string>()
+  const ownedPaneKeys = new Set<string>()
+  const proxySessionIds = new Set<string>()
+
+  // 1. 收集该 Bot 在群聊中的 proxy/member session ID（用于命中跨工作区群聊代理会话及其派生子 Worker）
+  for (const dg of dbGroups) {
+    for (const ms of dg.memberSessions || []) {
+      const msHost = ms.host || dg.host || 'local'
+      if (msHost !== bot.host) continue
+      if (ms.botId === bot.id && typeof ms.sessionId === 'string' && ms.sessionId.trim()) {
+        proxySessionIds.add(ms.sessionId.trim().replace(/^chat:/, ''))
+      }
+    }
+  }
+
+  // 2. 收集该 Bot 自身工作区（botHome 及名下工作区）中的所有会话 paneKey
+  const evaluateAgent = (ag: WorktreeAgentRecord, wt: WorktreeRecord): void => {
+    if (!ag || typeof ag !== 'object') return
+    if (typeof ag.updatedAt === 'number' && Number.isFinite(ag.updatedAt)) {
+      if (lastActivityAt === null || ag.updatedAt > lastActivityAt) {
+        lastActivityAt = ag.updatedAt
+      }
+    }
+    if (bot.paused) return
+    const st =
+      mapAgentStateToBotStatus(ag.state) ??
+      mapAgentStateToBotStatus(ag.mainAgent?.state) ??
+      mapAgentStateToBotStatus(ag.activity?.status)
+    if (st && STATUS_PRIORITY[st] > STATUS_PRIORITY[inferred]) {
+      inferred = st
+    }
+    if (st === 'waiting' || st === 'working') {
+      const candidateTitle = ag.activity?.title || ag.conversationName
+      considerTask(st, candidateTitle, ag.updatedAt ?? wt.lastActivityAt)
+    }
+  }
+
   for (const wt of botWorktrees) {
     if (wt.worktreeId) botWorktreeIds.add(wt.worktreeId)
     if (wt.unread) unread = true
@@ -652,26 +725,91 @@ export function inferBotStatus(
         lastActivityAt = wt.lastActivityAt
       }
     }
-    if (!bot.paused && Array.isArray(wt.agents)) {
+    if (Array.isArray(wt.agents)) {
       for (const ag of wt.agents) {
         if (!ag || typeof ag !== 'object') continue
-        const st = mapAgentStateToBotStatus(ag.state) ?? mapAgentStateToBotStatus(ag.mainAgent?.state)
-        if (st && STATUS_PRIORITY[st] > STATUS_PRIORITY[inferred]) {
-          inferred = st
-        }
-        if (st === 'waiting' || st === 'working') {
-          const candidateTitle = ag.activity?.title || ag.conversationName
-          considerTask(st, candidateTitle, ag.updatedAt ?? wt.lastActivityAt)
-        }
-        if (typeof ag.updatedAt === 'number' && Number.isFinite(ag.updatedAt)) {
-          if (lastActivityAt === null || ag.updatedAt > lastActivityAt) {
-            lastActivityAt = ag.updatedAt
-          }
-        }
+        const pk = typeof ag.paneKey === 'string' ? ag.paneKey.trim() : ''
+        if (pk) ownedPaneKeys.add(pk)
+        evaluateAgent(ag, wt)
       }
     }
   }
 
+  // 3. 建立同节点域全部 worktree agents 的父子 paneKey 索引，支持沿 parentPaneKey / activity.childOf 多级追溯（带防环）
+  const domainEntries: Array<{ wt: WorktreeRecord; ag: WorktreeAgentRecord; paneKey: string; parents: string[] }> = []
+  const parentRefsByPaneKey = new Map<string, string[]>()
+
+  for (const wt of worktrees) {
+    if (!matchesHostDomain(bot.host, wt) || !Array.isArray(wt.agents)) continue
+    for (const ag of wt.agents) {
+      if (!ag || typeof ag !== 'object') continue
+      const pk = typeof ag.paneKey === 'string' ? ag.paneKey.trim() : ''
+      const sid = typeof ag.sessionId === 'string' ? ag.sessionId.trim().replace(/^chat:/, '') : ''
+      const p1 = typeof ag.parentPaneKey === 'string' ? ag.parentPaneKey.trim() : ''
+      const p2 = typeof ag.activity?.childOf === 'string' ? ag.activity.childOf.trim() : ''
+      const parents: string[] = []
+      if (p1) parents.push(p1)
+      if (p2 && p2 !== p1) parents.push(p2)
+
+      // 若该 agent 本身就是该 Bot 的群聊 proxy/member session，直接归为种子 paneKey
+      if ((pk && matchesProxySessionKey(pk, proxySessionIds)) || (sid && proxySessionIds.has(sid))) {
+        if (pk) ownedPaneKeys.add(pk)
+        if (!botWorktreeSet.has(wt)) {
+          evaluateAgent(ag, wt)
+        }
+      }
+
+      if (pk && parents.length > 0) {
+        const existing = parentRefsByPaneKey.get(pk)
+        if (existing) {
+          for (const p of parents) {
+            if (!existing.includes(p)) existing.push(p)
+          }
+        } else {
+          parentRefsByPaneKey.set(pk, [...parents])
+        }
+      }
+
+      if (!botWorktreeSet.has(wt) && parents.length > 0) {
+        domainEntries.push({ wt, ag, paneKey: pk, parents })
+      }
+    }
+  }
+
+  const belongsToBotByLineage = (initialParents: readonly string[], selfPaneKey: string): boolean => {
+    const queue: string[] = [...initialParents]
+    const visited = new Set<string>()
+    if (selfPaneKey) visited.add(selfPaneKey)
+
+    while (queue.length > 0) {
+      const current = queue.shift()!
+      if (!current || visited.has(current)) continue
+      visited.add(current)
+      if (ownedPaneKeys.has(current) || matchesProxySessionKey(current, proxySessionIds)) {
+        return true
+      }
+      const upstream = parentRefsByPaneKey.get(current)
+      if (upstream) {
+        for (const up of upstream) {
+          if (!visited.has(up)) queue.push(up)
+        }
+      }
+    }
+    return false
+  }
+
+  for (const entry of domainEntries) {
+    if (!belongsToBotByLineage(entry.parents, entry.paneKey)) continue
+    if (entry.paneKey) ownedPaneKeys.add(entry.paneKey)
+    if (typeof entry.wt.lastActivityAt === 'number' && Number.isFinite(entry.wt.lastActivityAt)) {
+      if (lastActivityAt === null || entry.wt.lastActivityAt > lastActivityAt) {
+        lastActivityAt = entry.wt.lastActivityAt
+      }
+    }
+    evaluateAgent(entry.ag, entry.wt)
+  }
+
+  // 4. 聚合实时 agent.status.changed 信号（支持按子 Worker paneKey 直接命中）
   if (!bot.paused) {
     for (const sig of liveSignals) {
       if (
@@ -682,11 +820,15 @@ export function inferBotStatus(
       ) {
         continue
       }
+      const sigPaneKey = typeof sig.paneKey === 'string' ? sig.paneKey.trim() : ''
+      const matchedByPaneKey = Boolean(
+        sigPaneKey && (ownedPaneKeys.has(sigPaneKey) || matchesProxySessionKey(sigPaneKey, proxySessionIds))
+      )
       const matchedByWorkspace = Boolean(sig.workspaceId && botWorktreeIds.has(sig.workspaceId))
       const matchedByTitle = Boolean(
         sig.title && (sig.title === bot.name || sig.title.includes(bot.name))
       )
-      if (!matchedByWorkspace && !matchedByTitle) continue
+      if (!matchedByPaneKey && !matchedByWorkspace && !matchedByTitle) continue
       const st = mapAgentStateToBotStatus(sig.state)
       if (st && STATUS_PRIORITY[st] > STATUS_PRIORITY[inferred]) {
         inferred = st
@@ -770,7 +912,13 @@ export function buildBotsSnapshot(params: {
     const rawAvatar = meta?.avatar ?? null
     const agent = raw.agent !== 'unknown' ? raw.agent : meta?.agent ?? 'unknown'
     const { emoji, accentColor } = deriveBotVisual(raw.name, rawAvatar, raw.specialty)
-    const { status, unread, lastActivityAt, activeTaskTitle } = inferBotStatus(raw, worktrees, liveSignals, params.now ?? Date.now())
+    const { status, unread, lastActivityAt, activeTaskTitle } = inferBotStatus(
+      raw,
+      worktrees,
+      liveSignals,
+      params.now ?? Date.now(),
+      dbGroups
+    )
     const isRemote = raw.host !== 'local'
     const hostUnreachable = isRemote && unreachableSet.has(raw.host)
     // Current CLI worktree summaries identify bots by name, not by bot UUID.
