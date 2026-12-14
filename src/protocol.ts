@@ -233,6 +233,8 @@ declare module 'orca' {
     'bots.listChats': { input: ListChatsInput; output: ListChatsOutput }
     /** Save user-defined groups to plugin storage and return updated snapshot. */
     'bots.saveCustomGroups': { input: SaveCustomGroupsInput; output: SaveCustomGroupsOutput }
+    /** Report panel visibility changes so the status bar click can toggle show/hide accurately. */
+    'bots.panelVisibility': { input: { visible: boolean }; output: { ok: true } }
   }
 
   interface PluginPanelEvents {

@@ -984,9 +984,22 @@ elManagerList?.addEventListener('input', (e) => {
   }
 })
 
+function reportPanelVisibility(visible) {
+  if (typeof orca === 'undefined' || !orca?.plugin) return
+  void orca.plugin.request('bots.panelVisibility', { visible: Boolean(visible) }).catch(() => {})
+}
+
 async function init() {
   render()
   if (typeof orca === 'undefined') return
+
+  reportPanelVisibility(document.visibilityState === 'visible')
+  document.addEventListener('visibilitychange', () => {
+    reportPanelVisibility(document.visibilityState === 'visible')
+  })
+  window.addEventListener('pagehide', () => {
+    reportPanelVisibility(false)
+  })
 
   if (typeof orca.on === 'function') {
     orca.on('theme', ({ colorScheme }) => {

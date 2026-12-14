@@ -1365,3 +1365,60 @@ test('keeps native groups intact when all members join custom groups and ignores
   assert.equal(b2.status, 'idle')
   assert.equal(b2.taskSummary, '自动化测试')
 })
+
+test('toggles opening the command-center panel and hiding the right sidebar when status bar command is triggered', async () => {
+  const calls: string[][] = []
+  const host = mockHost({
+    results: {
+      'agents.list': { agents: [] },
+      'statusBar.update': { ok: true },
+      'commands.run': { ran: true }
+    }
+  })
+  const worker = await mountWorker({
+    default: (orca: OrcaWorkerApi) => activateWithDeps(orca, {
+      enablePolling: false,
+      readLocalBotMeta: async () => ({ byId: new Map(), byName: new Map() }),
+      readMascotAssets: async () => new Map(),
+      readDbBotGroups: async () => [],
+      runOrcaCli: async (args) => {
+        calls.push(args)
+        if (args[0] === 'plugin' && args[1] === 'open') {
+          if (args[2] === 'local.bot-command-center') return JSON.stringify({ ok: false })
+          return cliJson({ pluginKey: args[2], panelId: 'command-center' })
+        }
+        if (args[0] === 'plugin' && args[1] === 'list') {
+          return cliJson({ plugins: [{ pluginKey: 'custom.bot-command-center' }] })
+        }
+        if (args[0] === 'bot' && args[1] === 'list') return cliJson({ bots: [] })
+        return cliJson({ worktrees: [] })
+      }
+    }),
+    deactivate
+  }, { host })
+
+  // 1. 面板未显示时点击：自动展开右侧边栏并切到 Bot 指挥台
+  await worker.command('bot-command-center.refresh')
+  assert.ok(calls.some((c) => c[0] === 'plugin' && c[1] === 'open' && c[2] === 'local.bot-command-center' && c[4] === 'command-center'))
+  assert.ok(calls.some((c) => c[0] === 'plugin' && c[1] === 'list'))
+  assert.ok(calls.some((c) => c[0] === 'plugin' && c[1] === 'open' && c[2] === 'custom.bot-command-center' && c[4] === 'command-center'))
+  assert.equal(host.callsOf('commands.run').length, 0)
+
+  // 2. 再次点击：面板已可见，自动隐藏右侧边栏
+  const hideMsg = await worker.command('bot-command-center.refresh')
+  assert.equal(hideMsg, '已收起 Bot 指挥台')
+  assert.deepEqual(host.callsOf('commands.run'), [{ action: 'sidebar.right.toggle' }])
+
+  // 3. 面板上报可见后再点击：同样自动隐藏
+  await worker.request('bots.panelVisibility', { visible: true })
+  await worker.command('bot-command-center.refresh')
+  assert.equal(host.callsOf('commands.run').length, 2)
+
+  // 4. 面板上报隐藏后再点击：重新展开
+  await worker.request('bots.panelVisibility', { visible: false })
+  const openCountBefore = calls.filter((c) => c[0] === 'plugin' && c[1] === 'open').length
+  await worker.command('bot-command-center.refresh')
+  assert.equal(calls.filter((c) => c[0] === 'plugin' && c[1] === 'open').length, openCountBefore + 1)
+
+  await worker.deactivate()
+})

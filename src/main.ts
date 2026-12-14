@@ -448,6 +448,8 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
 
   let cachedSnapshot: BotsSnapshot | null = null
   let inFlightSnapshot: Promise<BotsSnapshot> | null = null
+  let cachedPluginKey = 'local.bot-command-center'
+  let panelVisible = false
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let disposed = false
@@ -1222,10 +1224,73 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
     })
   )
 
+  disposables.push(
+    orca.panels.handle('bots.panelVisibility', async (input) => {
+      panelVisible = Boolean(input?.visible)
+      return { ok: true as const }
+    })
+  )
+
+  async function openCommandCenterPanel(): Promise<boolean> {
+    const tryOpen = async (pluginKey: string): Promise<boolean> => {
+      try {
+        const out = await deps.runOrcaCli(['plugin', 'open', pluginKey, '--panel', 'command-center', '--json'], 3000)
+        const parsed = JSON.parse(out) as { ok?: boolean }
+        return parsed?.ok === true
+      } catch {
+        return false
+      }
+    }
+
+    if (await tryOpen(cachedPluginKey)) {
+      panelVisible = true
+      return true
+    }
+
+    // 若非 local 发布者安装，则动态查找已安装的 *.bot-command-center 插件键并重试一次
+    try {
+      const listOut = await deps.runOrcaCli(['plugin', 'list', '--json'], 3000)
+      const parsed = JSON.parse(listOut) as { ok?: boolean; result?: { plugins?: { pluginKey?: string }[] } }
+      const matched = parsed?.result?.plugins?.find(
+        (p) => typeof p?.pluginKey === 'string' && p.pluginKey.endsWith('.bot-command-center') && p.pluginKey !== cachedPluginKey
+      )
+      if (matched?.pluginKey) {
+        cachedPluginKey = matched.pluginKey
+        if (await tryOpen(cachedPluginKey)) {
+          panelVisible = true
+          return true
+        }
+      }
+    } catch {
+      // 无桌面窗口或测试环境静默忽略
+    }
+    return false
+  }
+
+  async function hideRightSidebar(): Promise<boolean> {
+    try {
+      const res = await orca.host.call('commands.run', { action: 'sidebar.right.toggle' })
+      if (res?.ran === true) {
+        panelVisible = false
+        return true
+      }
+    } catch {
+      // 无桌面窗口或权限不足时忽略
+    }
+    return false
+  }
+
   // Register commands
   disposables.push(
     orca.commands.register('bot-command-center.refresh', async () => {
-      const snapshot = await refreshAndBroadcast(true)
+      if (panelVisible) {
+        const hidden = await hideRightSidebar()
+        if (hidden) return '已收起 Bot 指挥台'
+      }
+      const [, snapshot] = await Promise.all([
+        openCommandCenterPanel(),
+        refreshAndBroadcast(true)
+      ])
       const warning = readWarning(snapshot)
       if (warning) return warning.tooltip
       return `已刷新 Bot 指挥台：共 ${snapshot.counts.all} 个 Bot（${snapshot.counts.waiting} 等你处理，${snapshot.counts.working} 工作中）`

@@ -34,7 +34,7 @@
         "text": "Bot 指挥台",
         "icon": "bot",
         "tone": "neutral",
-        "tooltip": "Bot 指挥台：点击刷新 Bot 状态",
+        "tooltip": "Bot 指挥台：点击展开或收起右侧面板",
         "command": "bot-command-center.refresh"
       }
     ],
