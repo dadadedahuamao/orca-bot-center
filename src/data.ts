@@ -12,6 +12,7 @@ import type {
   HostNodeInfo,
   StatusCounts
 } from './protocol'
+import { sanitizeCustomGroupIconForStorage } from './icon-engine'
 
 export interface RawBotEntry {
   id: string
@@ -569,7 +570,7 @@ export function normalizeCustomGroups(raw: unknown): CustomGroupConfig[] {
     const name = typeof g.name === 'string' && g.name.trim() ? g.name.trim() : ''
     if (!id || !name || seenIds.has(id)) continue
     seenIds.add(id)
-    const icon = typeof g.icon === 'string' && g.icon.trim() ? g.icon.trim() : '👥'
+    const icon = sanitizeCustomGroupIconForStorage(g.icon)
     const botIds = Array.isArray(g.botIds)
       ? Array.from(new Set(g.botIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)))
       : []

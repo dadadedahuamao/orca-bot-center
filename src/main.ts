@@ -15,15 +15,38 @@ import type {
   BotGroup,
   BotsSnapshot,
   CustomGroupConfig,
+  GenerateGroupIconInput,
+  GenerateGroupIconOutput,
   GetAvatarChunkInput,
   GetAvatarChunkOutput,
+  GetIconApiConfigOutput,
   ListChatsInput,
   ListChatsOutput,
   OpenChatInput,
   OpenChatOutput,
   OpenGroupChatInput,
-  OpenGroupChatOutput
+  OpenGroupChatOutput,
+  SaveIconApiConfigInput,
+  SaveIconApiConfigOutput
 } from './protocol'
+import {
+  buildLocalCliSvgPrompt,
+  DEFAULT_ICON_API_MODEL,
+  defaultRunLocalAiCli,
+  formatApiEngineLabel,
+  formatLocalCliEngineLabel,
+  generateIconViaApi,
+  ICON_API_TIMEOUT_MS,
+  LOCAL_AI_CLI_TIMEOUT_MS,
+  normalizeIconApiBaseUrl,
+  normalizeIconStyle,
+  normalizeStoredIconApiConfig,
+  sanitizeCliDiagnosticReason,
+  summarizeIconApiConfig,
+  svgToSafeDataUrl,
+  type LocalAiCliRunner,
+  type StoredIconApiConfig
+} from './icon-engine'
 import {
   buildBotsSnapshot,
   findBotHomeFolderWorkspaceId,
@@ -51,6 +74,7 @@ import {
 const execFileAsync = promisify(execFile)
 
 const STORAGE_CUSTOM_GROUPS = 'customGroups'
+const STORAGE_ICON_AI_CONFIG = 'groupIconAiConfig'
 const STATUS_BAR_ID = 'bot-status-summary'
 const DEFAULT_REFRESH_SEC = 30
 const CLI_TIMEOUT_MS = 8000
@@ -93,6 +117,14 @@ export interface WorkerDeps {
   pluginId?: string
   /** 动态覆盖面板 ID（默认 command-center）。 */
   panelId?: string
+  /** 可注入的 fetch 实现（用于 API 彩图模式单元测试）。 */
+  fetchImpl?: typeof fetch
+  /** 可注入的本机 AI CLI 执行器（用于本机矢量模式单元测试）。 */
+  runLocalAiCli?: LocalAiCliRunner
+  /** 生图 API 超时覆盖（毫秒，默认 30000）。 */
+  iconApiTimeoutMs?: number
+  /** 本机 AI CLI 超时覆盖（毫秒，默认 45000）。 */
+  localAiCliTimeoutMs?: number
 }
 
 async function defaultRunOrcaCli(args: string[], timeoutMs = CLI_TIMEOUT_MS): Promise<string> {
@@ -439,6 +471,7 @@ const DEFAULT_DEPS: WorkerDeps = {
   readLocalBotMeta: defaultReadLocalBotMeta,
   readMascotAssets: defaultReadMascotAssets,
   readDbBotGroups: defaultReadDbBotGroups,
+  runLocalAiCli: defaultRunLocalAiCli,
   now: () => Date.now(),
   enablePolling: true
 }
@@ -1297,12 +1330,177 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
     })
   )
 
+  async function readStoredIconApiConfig(): Promise<StoredIconApiConfig> {
+    const raw = await orca.storage.get(STORAGE_ICON_AI_CONFIG).catch(() => null)
+    return normalizeStoredIconApiConfig(raw)
+  }
+
+  async function getIconApiConfig(): Promise<GetIconApiConfigOutput> {
+    const stored = await readStoredIconApiConfig()
+    return {
+      ok: true,
+      config: summarizeIconApiConfig(stored)
+    }
+  }
+
+  async function saveIconApiConfig(input: SaveIconApiConfigInput): Promise<SaveIconApiConfigOutput> {
+    const prev = await readStoredIconApiConfig()
+    const nextBaseUrl = input?.baseUrl !== undefined
+      ? normalizeIconApiBaseUrl(input.baseUrl)
+      : prev.baseUrl
+    if (!nextBaseUrl) {
+      return {
+        ok: false,
+        config: summarizeIconApiConfig(prev),
+        message: 'API Base URL 格式无效，请填写以 http:// 或 https:// 开头的地址。'
+      }
+    }
+
+    const nextModel =
+      typeof input?.model === 'string' && input.model.trim()
+        ? input.model.trim().slice(0, 120)
+        : prev.model || DEFAULT_ICON_API_MODEL
+
+    let nextApiKey = prev.apiKey
+    if (input?.clearApiKey) {
+      nextApiKey = ''
+    } else if (typeof input?.apiKey === 'string' && input.apiKey.trim()) {
+      nextApiKey = input.apiKey.trim()
+    }
+
+    const wantApi = input?.mode === 'api' || (input?.mode === undefined && Boolean(nextApiKey))
+    const enabled = Boolean(wantApi && nextApiKey)
+    const nextConfig: StoredIconApiConfig = {
+      baseUrl: nextBaseUrl,
+      apiKey: nextApiKey,
+      model: nextModel,
+      enabled
+    }
+
+    await orca.storage.set(STORAGE_ICON_AI_CONFIG, nextConfig as unknown as JsonValue)
+    const summary = summarizeIconApiConfig(nextConfig)
+    if (wantApi && !nextApiKey) {
+      return {
+        ok: true,
+        config: summary,
+        message: '未填写 API Key，已自动使用本机 AI 矢量模式（免配置）。'
+      }
+    }
+    return {
+      ok: true,
+      config: summary,
+      message: summary.mode === 'api' ? '已保存并启用 API 彩图生图模式' : '已切回本机 AI 矢量模式（免配置）'
+    }
+  }
+
+  async function generateGroupIcon(
+    input: GenerateGroupIconInput,
+    signal?: AbortSignal
+  ): Promise<GenerateGroupIconOutput> {
+    const prompt = typeof input?.prompt === 'string' ? input.prompt.trim().slice(0, 300) : ''
+    const groupName = typeof input?.groupName === 'string' ? input.groupName.trim().slice(0, 48) : ''
+    const style = normalizeIconStyle(input?.style)
+    const seed = typeof input?.seed === 'number' && Number.isFinite(input.seed) ? Math.max(0, Math.floor(input.seed)) : 0
+    const effectivePrompt = prompt || groupName || '智能协作徽章'
+
+    const stored = await readStoredIconApiConfig()
+    if (stored.enabled && stored.apiKey) {
+      const apiRes = await generateIconViaApi({
+        config: stored,
+        prompt: effectivePrompt,
+        groupName,
+        style,
+        seed,
+        fetchImpl: deps.fetchImpl,
+        timeoutMs: deps.iconApiTimeoutMs ?? ICON_API_TIMEOUT_MS,
+        signal
+      })
+      if (!apiRes.ok) {
+        return {
+          ok: false,
+          mode: 'api',
+          message: apiRes.message
+        }
+      }
+      return {
+        ok: true,
+        mode: 'api',
+        engineSource: 'api',
+        engineProvider: apiRes.model,
+        engineLabel: formatApiEngineLabel(apiRes.model),
+        dataUrl: apiRes.dataUrl
+      }
+    }
+
+    // 模式 B：真实调用本机 AI CLI（codex / gemini / claude，默认超时 45s），严禁拿假模板冒充成功
+    const cliRunner = deps.runLocalAiCli
+    if (!cliRunner) {
+      return {
+        ok: false,
+        mode: 'vector',
+        message: '本机 AI 引擎调用失败（未配置本机 AI 执行器），请重试或配置生图 API Key'
+      }
+    }
+
+    let failureReason = ''
+    try {
+      const cliPrompt = buildLocalCliSvgPrompt(effectivePrompt, style, groupName, seed)
+      const cliOut = await cliRunner(cliPrompt, deps.localAiCliTimeoutMs ?? LOCAL_AI_CLI_TIMEOUT_MS, signal)
+      if (cliOut && cliOut.ok !== false && typeof cliOut.svg === 'string') {
+        const safeDataUrl = svgToSafeDataUrl(cliOut.svg)
+        if (safeDataUrl) {
+          return {
+            ok: true,
+            mode: 'vector',
+            engineSource: 'cli',
+            engineProvider: cliOut.cli,
+            engineLabel: formatLocalCliEngineLabel(cliOut.cli),
+            dataUrl: safeDataUrl
+          }
+        }
+        failureReason = 'AI 输出未通过 SVG 安全校验或体积超限'
+      } else if (cliOut && cliOut.ok === false && typeof cliOut.reason === 'string' && cliOut.reason.trim()) {
+        failureReason = cliOut.reason
+      } else {
+        failureReason = '所有本机 AI CLI（codex / gemini / claude）均未返回有效 SVG'
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || '')
+      failureReason = msg || '本机 AI CLI 执行异常'
+    }
+
+    const safeReason = sanitizeCliDiagnosticReason(failureReason)
+    return {
+      ok: false,
+      mode: 'vector',
+      message: `本机 AI 引擎调用失败（${safeReason}），请重试或配置生图 API Key`
+    }
+  }
+
   disposables.push(
     orca.panels.handle('bots.saveCustomGroups', async (input) => {
       const normalized: CustomGroupConfig[] = normalizeCustomGroups(input?.groups)
       await orca.storage.set(STORAGE_CUSTOM_GROUPS, normalized as unknown as JsonValue)
       const snapshot = await refreshAndBroadcast(true)
       return { ok: true, snapshot }
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('bots.getIconApiConfig', async () => {
+      return getIconApiConfig()
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('bots.saveIconApiConfig', async (input) => {
+      return saveIconApiConfig(input || {})
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('bots.generateGroupIcon', async (input, context) => {
+      return generateGroupIcon(input || { prompt: '' }, context?.signal)
     })
   )
 

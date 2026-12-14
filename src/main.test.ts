@@ -14,6 +14,21 @@ import {
   type WorktreeRecord
 } from './data'
 import { activateWithDeps, deactivate, type WorkerDeps } from './main'
+import {
+  buildLocalAiCliInvocationArgs,
+  buildLocalCliSvgPrompt,
+  extractJsEntryFromShimContent,
+  formatApiEngineLabel,
+  formatLocalCliEngineLabel,
+  LOCAL_AI_CLI_TIMEOUT_MS,
+  maskApiKey,
+  resolveLocalAiCliExecutable,
+  resolveNodeExecutable,
+  sanitizeCliDiagnosticReason,
+  sanitizeCustomGroupIconForStorage,
+  sanitizeSvg,
+  svgToSafeDataUrl
+} from './icon-engine'
 
 const pairedHost = '192.0.2.42'
 const pairedBot = { id: 'bot-b', name: '示例阅读助手', server: { name: pairedHost, on: pairedHost } }
@@ -1732,5 +1747,375 @@ test('aggregates cross-workspace active child workers (parentPaneKey / activity.
   assert.equal((host.callsOf('statusBar.update').at(-1) as { text: string }).text, '1 个 Bot 工作中')
 
   childState = 'done'
+  await worker.deactivate()
+})
+
+test('sanitizes untrusted SVGs by stripping script, foreignObject, event handlers, javascript: URLs, and external image hrefs', () => {
+  const maliciousSvg = `
+    \`\`\`svg
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" onload="alert(1)">
+      <script>window.pwn = true</script>
+      <foreignObject width="64" height="64"><body xmlns="http://www.w3.org/1999/xhtml"><img src="x" onerror="alert(2)"/></body></foreignObject>
+      <image href="https://evil.example/tracker.png" xlink:href="https://evil.example/tracker2.png" width="64" height="64"/>
+      <a href="javascript:alert(3)"><rect x="0" y="0" width="64" height="64" rx="14" fill="#2563eb" onclick="alert(4)"/></a>
+      <defs>
+        <linearGradient id="okGrad" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+          <stop stop-color="#2563eb"/>
+          <stop offset="1" stop-color="#38bdf8"/>
+        </linearGradient>
+      </defs>
+      <rect width="64" height="64" rx="14" fill="url(#okGrad)" style="background:url(https://evil.example/x)"/>
+      <circle cx="32" cy="32" r="14" fill="#ffffff" onerror="alert(5)"/>
+      <path d="M10 10L50 50" stroke="url(https://evil.example/s)" stroke-width="2"/>
+    </svg>
+    \`\`\`
+  `
+  const cleaned = sanitizeSvg(maliciousSvg)
+  assert.ok(cleaned)
+  assert.equal(/<script/i.test(cleaned), false)
+  assert.equal(/<foreignObject/i.test(cleaned), false)
+  assert.equal(/<image/i.test(cleaned), false)
+  assert.equal(/\bon[a-z]+\s*=/i.test(cleaned), false)
+  assert.equal(/javascript:/i.test(cleaned), false)
+  assert.equal(/evil\.example/i.test(cleaned), false)
+  assert.ok(cleaned.includes('fill="url(#okGrad)"'))
+  assert.ok(cleaned.includes('<circle cx="32" cy="32" r="14" fill="#ffffff"/>'))
+
+  const safeDataUrl = svgToSafeDataUrl(maliciousSvg)
+  assert.ok(safeDataUrl && safeDataUrl.startsWith('data:image/svg+xml;base64,'))
+  const decoded = Buffer.from(safeDataUrl.slice('data:image/svg+xml;base64,'.length), 'base64').toString('utf8')
+  assert.equal(/<script|<foreignObject|<image|onload|onerror|javascript:|evil\.example/i.test(decoded), false)
+
+  // 纯恶意无几何图形 SVG 必须被拒绝
+  assert.equal(sanitizeSvg('<svg><script>alert(1)</script></svg>'), null)
+  assert.equal(sanitizeCustomGroupIconForStorage('data:text/html;base64,PHNjcmlwdD48L3NjcmlwdD4='), 'layers')
+
+  // 超时常量、变体 prompt 与敏感路径/密钥脱敏校验
+  assert.equal(LOCAL_AI_CLI_TIMEOUT_MS, 45_000)
+  const p1 = buildLocalCliSvgPrompt('金色火箭发射', '3d', '冲刺组', 0)
+  const p2 = buildLocalCliSvgPrompt('金色火箭发射', '3d', '冲刺组', 1)
+  assert.ok(p1.includes('Variation #1'))
+  assert.ok(p2.includes('Variation #2: use a fresh composition, distinct silhouette and color palette from previous attempts'))
+  assert.notEqual(p1, p2)
+
+  const redactedDiag = sanitizeCliDiagnosticReason(
+    'Failed at D:\\Program Files\\nodejs\\codex.cmd with Bearer secret-token-123456 and sk-abcd1234efgh5678'
+  )
+  assert.equal(redactedDiag.includes('D:\\Program'), false)
+  assert.equal(redactedDiag.includes('secret-token-123456'), false)
+  assert.equal(redactedDiag.includes('sk-abcd1234efgh5678'), false)
+})
+
+test('resolves Windows .cmd/.ps1 shims to real node.exe + JS entry without ever executing .cmd or misusing Electron binary', async () => {
+  const winFiles = new Set([
+    'D:\\Program Files\\nodejs\\v24.13.0\\node.exe',
+    'D:\\Program Files\\nodejs\\v24.13.0\\node_global\\codex.cmd',
+    'D:\\Program Files\\nodejs\\v24.13.0\\node_global\\node_modules\\@openai\\codex\\bin\\codex.js',
+    'C:\\Users\\demo\\AppData\\Local\\Programs\\orca\\Orca.exe',
+    'C:\\Tools\\bin\\claude.exe'
+  ].map((p) => p.toLowerCase()))
+
+  const codexCmdContent = [
+    '@ECHO off',
+    'SET dp0=%~dp0',
+    'endLocal & "%_prog%"  "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*'
+  ].join('\r\n')
+
+  const statFile = async (p: string) => {
+    if (winFiles.has(p.toLowerCase())) return { isFile: () => true }
+    throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+  }
+  const readTextFile = async (p: string) => {
+    if (p.toLowerCase().endsWith('codex.cmd')) return codexCmdContent
+    throw new Error('ENOENT')
+  }
+
+  // 1. Electron 宿主环境下，resolveNodeExecutable 绝不返回 Orca.exe，而是定位真实 PATH 中的 node.exe
+  const nodeExe = await resolveNodeExecutable({
+    platform: 'win32',
+    isElectron: true,
+    execPath: 'C:\\Users\\demo\\AppData\\Local\\Programs\\orca\\Orca.exe',
+    pathEnv: 'C:\\Tools\\bin;D:\\Program Files\\nodejs\\v24.13.0;D:\\Program Files\\nodejs\\v24.13.0\\node_global',
+    statFile
+  })
+  assert.equal(nodeExe, 'D:\\Program Files\\nodejs\\v24.13.0\\node.exe')
+
+  // 2. 解析 codex.cmd -> node.exe + codex.js，绝不直接对 .cmd 调 execFile
+  const extracted = extractJsEntryFromShimContent(codexCmdContent, 'D:\\Program Files\\nodejs\\v24.13.0\\node_global')
+  assert.deepEqual(extracted, ['D:\\Program Files\\nodejs\\v24.13.0\\node_global\\node_modules\\@openai\\codex\\bin\\codex.js'])
+
+  const resolvedCodex = await resolveLocalAiCliExecutable('codex', {
+    platform: 'win32',
+    isElectron: true,
+    execPath: 'C:\\Users\\demo\\AppData\\Local\\Programs\\orca\\Orca.exe',
+    pathEnv: 'C:\\Tools\\bin;D:\\Program Files\\nodejs\\v24.13.0;D:\\Program Files\\nodejs\\v24.13.0\\node_global',
+    statFile,
+    readTextFile
+  })
+  assert.equal(resolvedCodex.ok, true)
+  if (resolvedCodex.ok) {
+    assert.equal(resolvedCodex.resolvedType, 'node-script')
+    assert.equal(resolvedCodex.command, 'D:\\Program Files\\nodejs\\v24.13.0\\node.exe')
+    assert.equal(resolvedCodex.command.toLowerCase().endsWith('.cmd'), false)
+    assert.deepEqual(resolvedCodex.prefixArgs, [
+      'D:\\Program Files\\nodejs\\v24.13.0\\node_global\\node_modules\\@openai\\codex\\bin\\codex.js'
+    ])
+  }
+
+  // 3. 真实 .exe 存在时直接优先使用 .exe
+  const resolvedClaude = await resolveLocalAiCliExecutable('claude', {
+    platform: 'win32',
+    isElectron: true,
+    execPath: 'C:\\Users\\demo\\AppData\\Local\\Programs\\orca\\Orca.exe',
+    pathEnv: 'C:\\Tools\\bin;D:\\Program Files\\nodejs\\v24.13.0',
+    statFile,
+    readTextFile
+  })
+  assert.equal(resolvedClaude.ok, true)
+  if (resolvedClaude.ok) {
+    assert.equal(resolvedClaude.resolvedType, 'exe')
+    assert.equal(resolvedClaude.command, 'C:\\Tools\\bin\\claude.exe')
+    assert.deepEqual(resolvedClaude.prefixArgs, [])
+  }
+
+  // 4. Codex 规范静默高速调用参数校验
+  const codexArgs = buildLocalAiCliInvocationArgs('codex', 'draw rocket', 'C:\\Temp\\out.svg.txt')
+  assert.deepEqual(codexArgs, [
+    'exec',
+    '--ephemeral',
+    '--skip-git-repo-check',
+    '--dangerously-bypass-approvals-and-sandbox',
+    '-c',
+    'model_reasoning_effort=low',
+    '-o',
+    'C:\\Temp\\out.svg.txt',
+    'draw rocket'
+  ])
+
+  // 5. 来源标签格式化校验
+  assert.equal(formatLocalCliEngineLabel('codex'), '由本机 Codex AI 实时创作')
+  assert.equal(formatLocalCliEngineLabel('gemini'), '由本机 Gemini AI 实时创作')
+  assert.equal(formatLocalCliEngineLabel('claude'), '由本机 Claude AI 实时创作')
+  assert.equal(formatApiEngineLabel('gpt-image-1'), '由生图 API（gpt-image-1）实时生成')
+})
+
+test('stores icon API config in storage:own with strict key masking and never returns plaintext API keys', async () => {
+  const secretKey = 'sk-proj-supersecret-9876543210'
+  const worker = await mountRoutingWorker(async (args) => {
+    if (args[1] === 'list') return cliJson({ bots: [] })
+    return cliJson({ worktrees: [] })
+  })
+
+  // 初始状态为免配置本机矢量模式
+  const initial = await worker.request('bots.getIconApiConfig', undefined)
+  assert.equal(initial.ok, true)
+  assert.equal(initial.config.mode, 'vector')
+  assert.equal(initial.config.hasApiKey, false)
+  assert.equal(initial.config.maskedApiKey, '')
+
+  // 非法协议 Base URL 被拒绝
+  const invalidUrl = await worker.request('bots.saveIconApiConfig', {
+    mode: 'api',
+    baseUrl: 'javascript:alert(1)',
+    apiKey: secretKey,
+    model: 'gpt-image-1'
+  })
+  assert.equal(invalidUrl.ok, false)
+  assert.equal(JSON.stringify(invalidUrl).includes(secretKey), false)
+
+  // 正常保存后进入 API 彩图模式，响应与后续查询均仅返回脱敏摘要
+  const saved = await worker.request('bots.saveIconApiConfig', {
+    mode: 'api',
+    baseUrl: 'https://api.example.test/v1/',
+    apiKey: secretKey,
+    model: 'gpt-image-1'
+  })
+  assert.equal(saved.ok, true)
+  assert.equal(saved.config.mode, 'api')
+  assert.equal(saved.config.baseUrl, 'https://api.example.test/v1')
+  assert.equal(saved.config.hasApiKey, true)
+  assert.equal(saved.config.maskedApiKey, maskApiKey(secretKey))
+  assert.equal(JSON.stringify(saved).includes(secretKey), false)
+
+  // 仅修改模型名不传 apiKey 时自动保留已有密钥且仍不回传明文
+  const updatedModel = await worker.request('bots.saveIconApiConfig', {
+    mode: 'api',
+    model: 'imagen-3'
+  })
+  assert.equal(updatedModel.ok, true)
+  assert.equal(updatedModel.config.mode, 'api')
+  assert.equal(updatedModel.config.model, 'imagen-3')
+  assert.equal(updatedModel.config.hasApiKey, true)
+  assert.equal(JSON.stringify(updatedModel).includes(secretKey), false)
+
+  const reread = await worker.request('bots.getIconApiConfig', undefined)
+  assert.equal(reread.config.hasApiKey, true)
+  assert.equal(reread.config.maskedApiKey, maskApiKey(secretKey))
+  assert.equal(JSON.stringify(reread).includes(secretKey), false)
+
+  // 切回免配置矢量模式
+  const backToVector = await worker.request('bots.saveIconApiConfig', { mode: 'vector' })
+  assert.equal(backToVector.ok, true)
+  assert.equal(backToVector.config.mode, 'vector')
+
+  await worker.deactivate()
+})
+
+test('routes group icon generation across real local AI CLI (no fake fallback), OpenAI Images API, Gemini API, and safe error redaction', async () => {
+  const secretKey = 'sk-live-secret-token-445566'
+  const fetchCalls: Array<{ url: string; body: string; auth: string | null }> = []
+  const cliCalls: Array<{ prompt: string; timeoutMs: number }> = []
+  let cliMode: 'svg' | 'fail-reason' | 'fail-null' = 'svg'
+  let fetchMode: 'openai-b64' | 'openai-url' | 'gemini' | 'error' = 'openai-b64'
+  const tinyPngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+
+  const worker = await mountWorker({
+    default: (orca: OrcaWorkerApi) => activateWithDeps(orca, {
+      enablePolling: false,
+      readLocalBotMeta: async () => ({ byId: new Map(), byName: new Map() }),
+      readMascotAssets: async () => new Map(),
+      readDbBotGroups: async () => [],
+      runOrcaCli: async (args) => cliJson(args[1] === 'list' ? { bots: [] } : { worktrees: [] }),
+      runLocalAiCli: async (prompt, timeoutMs) => {
+        cliCalls.push({ prompt, timeoutMs })
+        if (cliMode === 'fail-reason') {
+          return { ok: false, reason: 'codex 调用超时（45秒）；D:\\secret\\path\\codex.cmd sk-secret-99999999' }
+        }
+        if (cliMode === 'fail-null') return null
+        return {
+          ok: true,
+          cli: 'codex',
+          svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" onload="alert(1)"><script>bad()</script><rect width="64" height="64" rx="14" fill="#2563eb"/><circle cx="32" cy="32" r="14" fill="#fff"/></svg>'
+        }
+      },
+      fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const headers = new Headers(init?.headers)
+        fetchCalls.push({ url, body: String(init?.body || ''), auth: headers.get('authorization') })
+        if (fetchMode === 'error') {
+          return new Response(JSON.stringify({ error: { message: `Invalid key ${secretKey}` } }), { status: 401 })
+        }
+        if (fetchMode === 'openai-b64') {
+          return new Response(JSON.stringify({ data: [{ b64_json: tinyPngB64 }] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          })
+        }
+        if (fetchMode === 'openai-url') {
+          if (url.includes('/images/generations')) {
+            return new Response(JSON.stringify({ data: [{ url: 'https://cdn.example.test/icon.png' }] }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' }
+            })
+          }
+          return new Response(Buffer.from(tinyPngB64, 'base64'), {
+            status: 200,
+            headers: { 'content-type': 'image/png' }
+          })
+        }
+        return new Response(JSON.stringify({ predictions: [{ bytesBase64Encoded: tinyPngB64, mimeType: 'image/png' }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+      }) as typeof fetch
+    }),
+    deactivate
+  }, {
+    host: mockHost({ results: { 'agents.list': { agents: [] }, 'statusBar.update': { ok: true } } })
+  })
+
+  // 1. 模式 B：无 Key 真实走本机 AI CLI，严格清洗危险 SVG，透传 seed 变体提示与 45000ms 超时，并返回真实来源标签
+  const cliRes = await worker.request('bots.generateGroupIcon', { prompt: '蓝白研发徽章', groupName: '研发', style: 'vector', seed: 2 })
+  assert.equal(cliRes.ok, true)
+  assert.equal(cliRes.mode, 'vector')
+  assert.equal(cliRes.engineSource, 'cli')
+  assert.equal(cliRes.engineProvider, 'codex')
+  assert.equal(cliRes.engineLabel, '由本机 Codex AI 实时创作')
+  assert.equal(cliCalls.at(-1)?.timeoutMs, 45_000)
+  assert.ok(cliCalls.at(-1)?.prompt.includes('Variation #3'))
+  assert.ok(cliRes.dataUrl?.startsWith('data:image/svg+xml;base64,'))
+  const cliSvg = Buffer.from(cliRes.dataUrl!.slice('data:image/svg+xml;base64,'.length), 'base64').toString('utf8')
+  assert.equal(/<script|onload/i.test(cliSvg), false)
+
+  // 2. 模式 B：所有本机 CLI 失败时严禁返回假模板冒充成功，必须如实返回 ok:false 与脱敏错误提示
+  cliMode = 'fail-reason'
+  const failRes = await worker.request('bots.generateGroupIcon', { prompt: '数据指标图表', groupName: '数据组', style: '3d', seed: 1 })
+  assert.equal(failRes.ok, false)
+  assert.equal(failRes.mode, 'vector')
+  assert.equal(failRes.dataUrl, undefined)
+  assert.ok(failRes.message?.includes('本机 AI 引擎调用失败'))
+  assert.ok(failRes.message?.includes('请重试或配置生图 API Key'))
+  assert.equal(failRes.message?.includes('D:\\secret'), false)
+  assert.equal(failRes.message?.includes('sk-secret-99999999'), false)
+
+  cliMode = 'fail-null'
+  const failNullRes = await worker.request('bots.generateGroupIcon', { prompt: '数据指标图表', style: 'vector' })
+  assert.equal(failNullRes.ok, false)
+  assert.equal(failNullRes.dataUrl, undefined)
+  assert.ok(failNullRes.message?.includes('本机 AI 引擎调用失败'))
+
+  // 3. 模式 A：配置 OpenAI Images API 走彩图模式（b64_json）并标注真实模型来源
+  await worker.request('bots.saveIconApiConfig', {
+    mode: 'api',
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: secretKey,
+    model: 'gpt-image-1'
+  })
+  fetchMode = 'openai-b64'
+  const apiB64Res = await worker.request('bots.generateGroupIcon', { prompt: '蓝色地球仪', style: '3d', seed: 1 })
+  assert.equal(apiB64Res.ok, true)
+  assert.equal(apiB64Res.mode, 'api')
+  assert.equal(apiB64Res.engineSource, 'api')
+  assert.equal(apiB64Res.engineProvider, 'gpt-image-1')
+  assert.equal(apiB64Res.engineLabel, '由生图 API（gpt-image-1）实时生成')
+  assert.equal(apiB64Res.dataUrl, `data:image/png;base64,${tinyPngB64}`)
+  assert.equal(fetchCalls.at(-1)?.url, 'https://api.openai.com/v1/images/generations')
+  assert.equal(fetchCalls.at(-1)?.auth, `Bearer ${secretKey}`)
+  assert.ok(fetchCalls.at(-1)?.body.includes('Variation #2'))
+
+  // 4. 模式 A：兼容 OpenAI Images URL 返回格式
+  fetchMode = 'openai-url'
+  const apiUrlRes = await worker.request('bots.generateGroupIcon', { prompt: '橙色火箭', style: 'cartoon' })
+  assert.equal(apiUrlRes.ok, true)
+  assert.equal(apiUrlRes.dataUrl, `data:image/png;base64,${tinyPngB64}`)
+
+  // 5. 模式 A：兼容 Google Gemini Imagen 端点
+  await worker.request('bots.saveIconApiConfig', {
+    mode: 'api',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    model: 'imagen-3.0-generate-002'
+  })
+  fetchMode = 'gemini'
+  const geminiRes = await worker.request('bots.generateGroupIcon', { prompt: '绿色护盾', style: 'pixel' })
+  assert.equal(geminiRes.ok, true)
+  assert.equal(geminiRes.dataUrl, `data:image/png;base64,${tinyPngB64}`)
+  assert.ok(fetchCalls.at(-1)?.url.includes(':predict?key='))
+
+  // 6. 模式 A：API 错误返回友好中文提示且绝不泄露 API Key
+  fetchMode = 'error'
+  const errRes = await worker.request('bots.generateGroupIcon', { prompt: '测试报错', style: 'vector' })
+  assert.equal(errRes.ok, false)
+  assert.equal(errRes.mode, 'api')
+  assert.ok(errRes.message?.includes('鉴权失败'))
+  assert.equal(JSON.stringify(errRes).includes(secretKey), false)
+
+  // 7. bots.saveCustomGroups 自动清洗自定义 SVG 图标并保留安全自定义图
+  const dirtySvgB64 = Buffer.from(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" onload="x()"><script>bad()</script><rect width="64" height="64" rx="14" fill="#10b981"/></svg>',
+    'utf8'
+  ).toString('base64')
+  const savedCustom = await worker.request('bots.saveCustomGroups', {
+    groups: [
+      { id: 'cg-art', name: '设计组', icon: `data:image/svg+xml;base64,${dirtySvgB64}`, botIds: [] },
+      { id: 'cg-preset', name: '研发组', icon: 'code', botIds: [] }
+    ]
+  })
+  assert.equal(savedCustom.ok, true)
+  const storedArt = savedCustom.snapshot.customGroups.find((g) => g.id === 'cg-art')
+  assert.ok(storedArt?.icon.startsWith('data:image/svg+xml;base64,'))
+  const storedDecoded = Buffer.from(storedArt!.icon.slice('data:image/svg+xml;base64,'.length), 'base64').toString('utf8')
+  assert.equal(/<script|onload/i.test(storedDecoded), false)
+  assert.equal(savedCustom.snapshot.customGroups.find((g) => g.id === 'cg-preset')?.icon, 'code')
+
   await worker.deactivate()
 })

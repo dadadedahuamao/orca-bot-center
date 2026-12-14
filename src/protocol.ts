@@ -219,6 +219,52 @@ export interface SaveCustomGroupsOutput {
   snapshot: BotsSnapshot
 }
 
+export type GroupIconStyle = 'vector' | 'cartoon' | '3d' | 'pixel'
+
+export interface IconApiConfigSummary {
+  mode: 'api' | 'vector'
+  baseUrl: string
+  model: string
+  hasApiKey: boolean
+  maskedApiKey: string
+}
+
+export interface GetIconApiConfigOutput {
+  ok: boolean
+  config: IconApiConfigSummary
+}
+
+export interface SaveIconApiConfigInput {
+  mode?: 'api' | 'vector'
+  baseUrl?: string
+  apiKey?: string
+  model?: string
+  clearApiKey?: boolean
+}
+
+export interface SaveIconApiConfigOutput {
+  ok: boolean
+  config: IconApiConfigSummary
+  message?: string
+}
+
+export interface GenerateGroupIconInput {
+  prompt: string
+  groupName?: string
+  style?: GroupIconStyle
+  seed?: number
+}
+
+export interface GenerateGroupIconOutput {
+  ok: boolean
+  mode: 'api' | 'vector'
+  engineSource?: 'api' | 'cli'
+  engineProvider?: string
+  engineLabel?: string
+  dataUrl?: string
+  message?: string
+}
+
 declare module 'orca' {
   interface PluginRequests {
     /** Fetch grouped bots, solo bots, host list, and realtime status counts. */
@@ -233,6 +279,12 @@ declare module 'orca' {
     'bots.listChats': { input: ListChatsInput; output: ListChatsOutput }
     /** Save user-defined groups to plugin storage and return updated snapshot. */
     'bots.saveCustomGroups': { input: SaveCustomGroupsInput; output: SaveCustomGroupsOutput }
+    /** Read sanitized icon AI API configuration summary (never exposes raw API key). */
+    'bots.getIconApiConfig': { input: undefined; output: GetIconApiConfigOutput }
+    /** Save icon AI API configuration to plugin storage or switch back to local vector mode. */
+    'bots.saveIconApiConfig': { input: SaveIconApiConfigInput; output: SaveIconApiConfigOutput }
+    /** Generate a custom group icon via configured image API or local AI / semantic vector engine. */
+    'bots.generateGroupIcon': { input: GenerateGroupIconInput; output: GenerateGroupIconOutput }
     /** Report panel visibility changes so the status bar click can toggle show/hide accurately. */
     'bots.panelVisibility': { input: { visible: boolean }; output: { ok: true } }
   }
