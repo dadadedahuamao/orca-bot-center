@@ -3,7 +3,7 @@
 // answers panel RPC requests, and keeps the status bar summary in sync.
 
 import { execFile } from 'node:child_process'
-import { access, readdir, readFile } from 'node:fs/promises'
+import { access, open, readdir, readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { extname, isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
@@ -15,6 +15,8 @@ import type {
   BotGroup,
   BotsSnapshot,
   CustomGroupConfig,
+  GetAvatarChunkInput,
+  GetAvatarChunkOutput,
   ListChatsInput,
   ListChatsOutput,
   OpenChatInput,
@@ -53,18 +55,31 @@ const STATUS_BAR_ID = 'bot-status-summary'
 const DEFAULT_REFRESH_SEC = 30
 const CLI_TIMEOUT_MS = 8000
 const REMOTE_TIMEOUT_MS = 2000
-const MAX_CUSTOM_AVATAR_BYTES = 128 * 1024
+export const MAX_CUSTOM_AVATAR_BYTES = 2 * 1024 * 1024
+export const AVATAR_CHUNK_BYTES = 512 * 1024
+const MAX_INLINE_MASCOT_BYTES = 128 * 1024
 const MAX_PANEL_POST_BYTES = 220 * 1024
 const CLI_UNAVAILABLE = '未找到可用的 Orca CLI，请确认 Orca 安装完整后刷新。'
 const READ_FAILED = '读取 Bot 列表失败，请稍后刷新。若问题持续，请重启 Orca。'
 
 export type MascotAssetMap = Map<string, string>
 
+export interface AvatarBufferSource {
+  bytes: Uint8Array
+  mime: string
+  version?: string | null
+}
+
+type AvatarRegistryEntry =
+  | { kind: 'file'; filePath: string; mime: string; size: number; version: string }
+  | { kind: 'buffer'; bytes: Uint8Array; mime: string; size: number; version: string }
+
 export interface WorkerDeps {
   runOrcaCli: (args: string[], timeoutMs?: number) => Promise<string>
   readLocalBotMeta: () => Promise<{ byId: Map<string, LocalBotMeta>; byName: Map<string, LocalBotMeta> }>
   readMascotAssets: (mascotIds: readonly string[]) => Promise<MascotAssetMap>
   readDbBotGroups: () => Promise<ParsedDbGroup[]>
+  readAvatarBuffer?: (avatarKey: string) => Promise<AvatarBufferSource | null>
   now: () => number
   enablePolling?: boolean
   remoteTimeoutMs?: number
@@ -92,21 +107,45 @@ function guessImageMime(filePath: string): string | null {
   return null
 }
 
-async function readImageAsDataUrl(filePath: string): Promise<string | null> {
+function parseDataUrlBuffer(dataUrl: string): AvatarBufferSource | null {
+  const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/)
+  if (!match) return null
+  const mime = match[1]
+  const bytes = Buffer.from(match[2], 'base64')
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_CUSTOM_AVATAR_BYTES) return null
+  return { bytes, mime, version: `inline-${bytes.byteLength}` }
+}
+
+async function readImageAsDataUrl(filePath: string, maxBytes = MAX_INLINE_MASCOT_BYTES): Promise<string | null> {
   const mime = guessImageMime(filePath)
   if (!mime) return null
   try {
     const buf = await readFile(filePath)
-    if (buf.byteLength === 0 || buf.byteLength > MAX_CUSTOM_AVATAR_BYTES) return null
+    if (buf.byteLength === 0 || buf.byteLength > maxBytes) return null
     return `data:${mime};base64,${buf.toString('base64')}`
   } catch {
     return null
   }
 }
 
-async function findCustomBotAvatarDataUrl(botDir: string, avatarSpec?: string): Promise<string | null> {
+interface AvatarFileDescriptor {
+  filePath?: string
+  inlineDataUrl?: string
+  mime: string
+  size: number
+  version: string
+}
+
+async function findCustomBotAvatarDescriptor(botDir: string, avatarSpec?: string): Promise<AvatarFileDescriptor | null> {
   if (avatarSpec && avatarSpec.startsWith('data:image/')) {
-    return avatarSpec
+    const parsed = parseDataUrlBuffer(avatarSpec)
+    if (!parsed) return null
+    return {
+      inlineDataUrl: avatarSpec,
+      mime: parsed.mime,
+      size: parsed.bytes.byteLength,
+      version: parsed.version || `inline-${parsed.bytes.byteLength}`
+    }
   }
   const candidates: string[] = []
   if (avatarSpec && !avatarSpec.startsWith('mascot:')) {
@@ -124,11 +163,24 @@ async function findCustomBotAvatarDataUrl(botDir: string, avatarSpec?: string): 
     join(botDir, 'avatar.webp'),
     join(botDir, 'avatar.jpg'),
     join(botDir, 'avatar.jpeg'),
-    join(botDir, 'avatar.svg')
+    join(botDir, 'avatar.svg'),
+    join(botDir, 'avatar.gif')
   )
   for (const filePath of candidates) {
-    const url = await readImageAsDataUrl(filePath)
-    if (url) return url
+    const mime = guessImageMime(filePath)
+    if (!mime) continue
+    try {
+      const info = await stat(filePath)
+      if (!info.isFile() || info.size <= 0 || info.size > MAX_CUSTOM_AVATAR_BYTES) continue
+      return {
+        filePath,
+        mime,
+        size: info.size,
+        version: `${Math.round(info.mtimeMs)}-${info.size}`
+      }
+    } catch {
+      // 忽略不存在或不可读的候选文件
+    }
   }
   return null
 }
@@ -159,15 +211,21 @@ async function defaultReadLocalBotMeta(): Promise<{
         const avatarColor = typeof parsed.avatarColor === 'string' ? parsed.avatarColor.trim() : undefined
         const id = typeof parsed.id === 'string' ? parsed.id.trim() : undefined
         const isMascot = Boolean(parseMascotId(avatar))
-        const avatarDataUrl = !isMascot ? await findCustomBotAvatarDataUrl(botDir, avatar) : null
+        const descriptor = !isMascot ? await findCustomBotAvatarDescriptor(botDir, avatar) : null
+        const customKey = descriptor ? `custom:${id || dirName}` : undefined
         const meta: LocalBotMeta = {
           id,
           name: typeof parsed.name === 'string' ? parsed.name.trim() : undefined,
           agent: typeof parsed.agent === 'string' ? parsed.agent.trim() : undefined,
-          avatar,
+          avatar: descriptor?.inlineDataUrl ? 'inline-custom' : avatar,
           avatarColor,
-          avatarDataUrl: avatarDataUrl ?? undefined,
-          avatarKey: avatarDataUrl && id ? `custom:${id}` : undefined
+          // 自定义头像默认不内联进快照，仅保留元信息，走 512 KiB 分块 RPC 按需加载
+          avatarDataUrl: descriptor?.inlineDataUrl,
+          avatarKey: customKey,
+          avatarVersion: descriptor?.version,
+          avatarFilePath: descriptor?.filePath,
+          avatarMime: descriptor?.mime,
+          avatarSize: descriptor?.size
         }
         if (meta.id) byId.set(meta.id, meta)
         if (meta.name) byName.set(meta.name, meta)
@@ -283,6 +341,66 @@ function getCandidateOrchestrationDbPaths(): string[] {
   return Array.from(new Set(paths))
 }
 
+async function readDbBotGroupsFromSqlite(dbPath: string): Promise<{
+  rows: DbBotGroupRow[]
+  sidebarRows: DbBotGroupSidebarRow[]
+} | null> {
+  // 优先使用 Node.js 内置 node:sqlite（零外部依赖，Windows 无需安装 sqlite3.exe）
+  try {
+    const sqlite = await import('node:sqlite')
+    if (sqlite && typeof sqlite.DatabaseSync === 'function') {
+      const db = new sqlite.DatabaseSync(dbPath, { readOnly: true })
+      try {
+        const rawRows = db.prepare('SELECT id, record FROM bot_groups;').all()
+        const rows = Array.isArray(rawRows) ? (rawRows as DbBotGroupRow[]) : []
+        let sidebarRows: DbBotGroupSidebarRow[] = []
+        try {
+          const rawSidebar = db.prepare('SELECT group_id, latest FROM bot_group_sidebar;').all()
+          if (Array.isArray(rawSidebar)) sidebarRows = rawSidebar as DbBotGroupSidebarRow[]
+        } catch {
+          // bot_group_sidebar is optional.
+        }
+        return { rows, sidebarRows }
+      } finally {
+        db.close()
+      }
+    }
+  } catch {
+    // 回退到 sqlite3 CLI
+  }
+
+  try {
+    const { stdout } = await execFileAsync(
+      'sqlite3',
+      ['-readonly', '-json', dbPath, 'SELECT id, record FROM bot_groups;'],
+      { timeout: 3000, maxBuffer: 2 * 1024 * 1024 }
+    )
+    const trimmed = stdout.trim()
+    if (!trimmed) return null
+    const rows = JSON.parse(trimmed) as DbBotGroupRow[]
+    if (!Array.isArray(rows)) return null
+
+    let sidebarRows: DbBotGroupSidebarRow[] = []
+    try {
+      const sidebarRes = await execFileAsync(
+        'sqlite3',
+        ['-readonly', '-json', dbPath, 'SELECT group_id, latest FROM bot_group_sidebar;'],
+        { timeout: 3000, maxBuffer: 2 * 1024 * 1024 }
+      )
+      const sidebarTrimmed = sidebarRes.stdout.trim()
+      if (sidebarTrimmed) {
+        const parsedSidebar = JSON.parse(sidebarTrimmed) as DbBotGroupSidebarRow[]
+        if (Array.isArray(parsedSidebar)) sidebarRows = parsedSidebar
+      }
+    } catch {
+      // bot_group_sidebar is optional.
+    }
+    return { rows, sidebarRows }
+  } catch {
+    return null
+  }
+}
+
 async function defaultReadDbBotGroups(): Promise<ParsedDbGroup[]> {
   const merged: ParsedDbGroup[] = []
   const seenIds = new Set<string>()
@@ -293,41 +411,13 @@ async function defaultReadDbBotGroups(): Promise<ParsedDbGroup[]> {
     } catch {
       continue
     }
-    try {
-      const { stdout } = await execFileAsync(
-        'sqlite3',
-        ['-readonly', '-json', dbPath, 'SELECT id, record FROM bot_groups;'],
-        { timeout: 3000, maxBuffer: 2 * 1024 * 1024 }
-      )
-      const trimmed = stdout.trim()
-      if (!trimmed) continue
-      const rows = JSON.parse(trimmed) as DbBotGroupRow[]
-      if (!Array.isArray(rows)) continue
-
-      let sidebarRows: DbBotGroupSidebarRow[] = []
-      try {
-        const sidebarRes = await execFileAsync(
-          'sqlite3',
-          ['-readonly', '-json', dbPath, 'SELECT group_id, latest FROM bot_group_sidebar;'],
-          { timeout: 3000, maxBuffer: 2 * 1024 * 1024 }
-        )
-        const sidebarTrimmed = sidebarRes.stdout.trim()
-        if (sidebarTrimmed) {
-          const parsedSidebar = JSON.parse(sidebarTrimmed) as DbBotGroupSidebarRow[]
-          if (Array.isArray(parsedSidebar)) sidebarRows = parsedSidebar
-        }
-      } catch {
-        // bot_group_sidebar is optional.
+    const queried = await readDbBotGroupsFromSqlite(dbPath)
+    if (!queried) continue
+    for (const group of parseDbBotGroups(queried.rows, queried.sidebarRows)) {
+      if (!seenIds.has(group.id)) {
+        seenIds.add(group.id)
+        merged.push(group)
       }
-
-      for (const group of parseDbBotGroups(rows, sidebarRows)) {
-        if (!seenIds.has(group.id)) {
-          seenIds.add(group.id)
-          merged.push(group)
-        }
-      }
-    } catch {
-      // Gracefully degrade when sqlite3 is unavailable or bot_groups schema/table is absent.
     }
   }
 
@@ -354,6 +444,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
   const deps: WorkerDeps = { ...DEFAULT_DEPS, ...overrides }
   const disposables: Disposable[] = []
   const liveSignals = new Map<string, LiveAgentSignal>()
+  const avatarRegistry = new Map<string, AvatarRegistryEntry>()
 
   let cachedSnapshot: BotsSnapshot | null = null
   let inFlightSnapshot: Promise<BotsSnapshot> | null = null
@@ -511,8 +602,41 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
       const combinedSignals: LiveAgentSignal[] = [...hostAgents, ...liveSignals.values()]
 
       const mascotIds: string[] = []
+      const sanitizedLocalById = new Map<string, LocalBotMeta>()
+      const sanitizedLocalByName = new Map<string, LocalBotMeta>()
+      const registerMetaAvatar = (meta: LocalBotMeta): LocalBotMeta => {
+        if (meta.avatarKey && meta.avatarFilePath && meta.avatarMime && meta.avatarSize) {
+          avatarRegistry.set(meta.avatarKey, {
+            kind: 'file',
+            filePath: meta.avatarFilePath,
+            mime: meta.avatarMime,
+            size: meta.avatarSize,
+            version: meta.avatarVersion || `${meta.avatarSize}`
+          })
+          return { ...meta, avatarDataUrl: undefined }
+        }
+        if (meta.avatarKey && meta.avatarDataUrl && meta.avatarDataUrl.startsWith('data:image/')) {
+          const parsed = parseDataUrlBuffer(meta.avatarDataUrl)
+          if (parsed) {
+            avatarRegistry.set(meta.avatarKey, {
+              kind: 'buffer',
+              bytes: parsed.bytes,
+              mime: parsed.mime,
+              size: parsed.bytes.byteLength,
+              version: meta.avatarVersion || parsed.version || `${parsed.bytes.byteLength}`
+            })
+            if (parsed.bytes.byteLength > 16 * 1024) {
+              return { ...meta, avatarDataUrl: undefined, avatarVersion: meta.avatarVersion || parsed.version || undefined }
+            }
+          }
+        }
+        return meta
+      }
+      for (const [k, v] of localMeta.byId.entries()) sanitizedLocalById.set(k, registerMetaAvatar(v))
+      for (const [k, v] of localMeta.byName.entries()) sanitizedLocalByName.set(k, registerMetaAvatar(v))
+
       for (const raw of rawBots) {
-        const meta = localMeta.byId.get(raw.id) ?? (raw.host === 'local' ? localMeta.byName.get(raw.name) : undefined)
+        const meta = sanitizedLocalById.get(raw.id) ?? (raw.host === 'local' ? sanitizedLocalByName.get(raw.name) : undefined)
         const mascotId = parseMascotId(meta?.avatar)
         if (mascotId) mascotIds.push(mascotId)
       }
@@ -520,8 +644,8 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
 
       const snapshot = buildBotsSnapshot({
         rawBots,
-        localMetaById: localMeta.byId,
-        localMetaByName: localMeta.byName,
+        localMetaById: sanitizedLocalById,
+        localMetaByName: sanitizedLocalByName,
         avatarAssets,
         worktrees: [...worktrees, ...remoteWorktrees],
         unreachableHosts,
@@ -564,8 +688,9 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
       debounceTimer = null
       void refreshAndBroadcast(true)
     }, 150)
-    if (typeof debounceTimer.unref === 'function') {
-      debounceTimer.unref()
+    const timerWithUnref = debounceTimer as unknown as { unref?: () => void }
+    if (typeof timerWithUnref?.unref === 'function') {
+      timerWithUnref.unref()
     }
   }
 
@@ -814,9 +939,11 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
     }
 
     const snapshot = cachedSnapshot ?? (await computeSnapshot(false))
-    const matchedGroup: BotGroup | undefined = snapshot.groups.find(
-      (g) => g.id === rawGroupId || g.groupId === rawGroupId || `db:${g.groupId ?? ''}` === rawGroupId
-    )
+    const allGroups = [...(snapshot.groups ?? []), ...(snapshot.nativeGroups ?? [])]
+    // 优先按完整 id 精确匹配，避免自定义分组 id（如 group-1）与原生群聊 rawId（group-1 -> db:group-1）碰撞
+    const matchedGroup: BotGroup | undefined =
+      allGroups.find((g) => g.id === rawGroupId) ??
+      allGroups.find((g) => g.groupId === rawGroupId || `db:${g.groupId ?? ''}` === rawGroupId)
     const groupName = (typeof input.groupName === 'string' && input.groupName.trim()) || matchedGroup?.name || rawGroupId
     const folderWorkspaceId =
       (typeof input.folderWorkspaceId === 'string' && input.folderWorkspaceId.trim()) ||
@@ -892,8 +1019,166 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
     pollTimer = setInterval(() => {
       void refreshAndBroadcast(true)
     }, intervalSec * 1000)
-    if (typeof pollTimer.unref === 'function') {
-      pollTimer.unref()
+    const timerWithUnref = pollTimer as unknown as { unref?: () => void }
+    if (typeof timerWithUnref?.unref === 'function') {
+      timerWithUnref.unref()
+    }
+  }
+
+  async function resolveAvatarRegistryEntry(avatarKey: string): Promise<AvatarRegistryEntry | null> {
+    const existing = avatarRegistry.get(avatarKey)
+    if (existing) {
+      if (existing.kind === 'file') {
+        try {
+          const info = await stat(existing.filePath)
+          if (info.isFile() && info.size > 0) {
+            const nextVersion = `${Math.round(info.mtimeMs)}-${info.size}`
+            const updated: AvatarRegistryEntry = {
+              ...existing,
+              size: info.size,
+              version: nextVersion
+            }
+            avatarRegistry.set(avatarKey, updated)
+            return updated
+          }
+        } catch {
+          avatarRegistry.delete(avatarKey)
+        }
+      } else {
+        return existing
+      }
+    }
+
+    if (deps.readAvatarBuffer) {
+      const provided = await deps.readAvatarBuffer(avatarKey).catch(() => null)
+      if (provided && provided.bytes.byteLength > 0) {
+        const entry: AvatarRegistryEntry = {
+          kind: 'buffer',
+          bytes: provided.bytes,
+          mime: provided.mime,
+          size: provided.bytes.byteLength,
+          version: provided.version || `buf-${provided.bytes.byteLength}`
+        }
+        avatarRegistry.set(avatarKey, entry)
+        return entry
+      }
+    }
+
+    const inlineAsset = cachedSnapshot?.avatarAssets?.[avatarKey]
+    if (inlineAsset) {
+      const parsed = parseDataUrlBuffer(inlineAsset)
+      if (parsed) {
+        const entry: AvatarRegistryEntry = {
+          kind: 'buffer',
+          bytes: parsed.bytes,
+          mime: parsed.mime,
+          size: parsed.bytes.byteLength,
+          version: parsed.version || `inline-${parsed.bytes.byteLength}`
+        }
+        avatarRegistry.set(avatarKey, entry)
+        return entry
+      }
+    }
+
+    const mascotId = parseMascotId(avatarKey)
+    if (mascotId) {
+      const resolved = await resolveMascotAssetsDir()
+      if (resolved) {
+        const escaped = mascotId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        const webpRe = new RegExp(`^${escaped}-(?!(?:rim|cut)-)[^/]+\\.webp$`, 'i')
+        const svgRe = new RegExp(`^${escaped}-[^/]+\\.svg$`, 'i')
+        const matched = resolved.files.find((f) => webpRe.test(f)) ?? resolved.files.find((f) => svgRe.test(f))
+        if (matched) {
+          const filePath = join(resolved.dir, matched)
+          const mime = guessImageMime(filePath)
+          if (mime) {
+            try {
+              const info = await stat(filePath)
+              if (info.isFile() && info.size > 0) {
+                const entry: AvatarRegistryEntry = {
+                  kind: 'file',
+                  filePath,
+                  mime,
+                  size: info.size,
+                  version: `${Math.round(info.mtimeMs)}-${info.size}`
+                }
+                avatarRegistry.set(avatarKey, entry)
+                return entry
+              }
+            } catch {
+              // 忽略读取失败
+            }
+          }
+        }
+      }
+    }
+
+    return null
+  }
+
+  async function getAvatarChunk(input: GetAvatarChunkInput): Promise<GetAvatarChunkOutput> {
+    const avatarKey = typeof input?.avatarKey === 'string' ? input.avatarKey.trim() : ''
+    if (!avatarKey || (!avatarKey.startsWith('custom:') && !avatarKey.startsWith('mascot:'))) {
+      return { ok: false, avatarKey, code: 'invalid_key', message: '无效的头像键。' }
+    }
+
+    const entry = await resolveAvatarRegistryEntry(avatarKey)
+    if (!entry) {
+      return { ok: false, avatarKey, code: 'not_found', message: '未找到对应头像资源。' }
+    }
+    if (entry.size > MAX_CUSTOM_AVATAR_BYTES) {
+      return { ok: false, avatarKey, code: 'too_large', message: '头像文件超过 2 MiB 上限。' }
+    }
+
+    const offset = Math.max(0, Math.floor(typeof input?.offset === 'number' && Number.isFinite(input.offset) ? input.offset : 0))
+    const reqLen = typeof input?.length === 'number' && Number.isFinite(input.length) ? Math.floor(input.length) : AVATAR_CHUNK_BYTES
+    const chunkLen = Math.min(AVATAR_CHUNK_BYTES, Math.max(1024, reqLen))
+
+    if (offset >= entry.size) {
+      return {
+        ok: true,
+        avatarKey,
+        mime: entry.mime,
+        chunkBase64: '',
+        offset,
+        nextOffset: entry.size,
+        totalBytes: entry.size,
+        done: true,
+        version: entry.version
+      }
+    }
+
+    const bytesToRead = Math.min(chunkLen, entry.size - offset)
+    try {
+      let chunkBase64 = ''
+      if (entry.kind === 'buffer') {
+        const slice = entry.bytes.subarray(offset, offset + bytesToRead)
+        chunkBase64 = Buffer.from(slice).toString('base64')
+      } else {
+        const handle = await open(entry.filePath, 'r')
+        try {
+          const buf = new Uint8Array(bytesToRead)
+          const { bytesRead } = await handle.read(buf, 0, bytesToRead, offset)
+          const actual = buf.subarray(0, bytesRead)
+          chunkBase64 = Buffer.from(actual).toString('base64')
+        } finally {
+          await handle.close()
+        }
+      }
+      const nextOffset = offset + bytesToRead
+      return {
+        ok: true,
+        avatarKey,
+        mime: entry.mime,
+        chunkBase64,
+        offset,
+        nextOffset,
+        totalBytes: entry.size,
+        done: nextOffset >= entry.size,
+        version: entry.version
+      }
+    } catch {
+      return { ok: false, avatarKey, code: 'read_failed', message: '读取头像分块失败。' }
     }
   }
 
@@ -901,6 +1186,12 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
   disposables.push(
     orca.panels.handle('bots.snapshot', async (input) => {
       return computeSnapshot(Boolean(input?.force))
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('bots.getAvatarChunk', async (input) => {
+      return getAvatarChunk(input)
     })
   )
 

@@ -33,6 +33,10 @@ export interface LocalBotMeta {
   avatarColor?: string
   avatarDataUrl?: string
   avatarKey?: string
+  avatarVersion?: string
+  avatarFilePath?: string
+  avatarMime?: string
+  avatarSize?: number
 }
 
 export interface WorktreeAgentRecord {
@@ -168,6 +172,32 @@ export function deriveBotVisual(name: string, avatar: string | null, specialty: 
 
   const accentColor = AVATAR_PALETTE[hashString(name || avatar || 'bot') % AVATAR_PALETTE.length]
   return { emoji, accentColor }
+}
+
+export function buildMemberKey(host: string | null | undefined, id: string): string {
+  const normalizedHost = typeof host === 'string' && host.trim() ? host.trim() : 'local'
+  return `${normalizedHost}::${id}`
+}
+
+function matchRoleFromText(text: string): string {
+  const t = text.toLowerCase()
+  if (/总管|统筹|调度|主管|ceo|总监/.test(t)) return '总管'
+  if (/测试|qa|回归|自动化测试|质量/.test(t)) return '测试'
+  if (/产品|需求|pm|prd/.test(t)) return '产品'
+  if (/设计|ui|ux|原型|视觉/.test(t)) return '设计'
+  if (/架构|tech\s*lead|评审/.test(t)) return '架构'
+  if (/运维|devops|部署|监控|k8s|docker/.test(t)) return '运维'
+  if (/后端|backend|服务端|接口|java|go|python/.test(t)) return '后端'
+  if (/前端|frontend|vue|react|页面/.test(t)) return '前端'
+  if (/数据|算法|分析|bi/.test(t)) return '数据'
+  if (/音频|视频|剪辑|媒体/.test(t)) return '媒体'
+  if (/阅读|文章|写作|文档|内容/.test(t)) return '内容'
+  if (/开发|工程|代码|dev/.test(t)) return '开发'
+  return ''
+}
+
+export function deriveRoleLabel(name: string, specialty: string): string {
+  return matchRoleFromText(name) || matchRoleFromText(specialty)
 }
 
 export function deriveShortName(name: string): string {
@@ -559,14 +589,57 @@ const STATUS_PRIORITY: Record<BotStatus, number> = {
   paused: 0
 }
 
+const LIVE_SIGNAL_STALE_MS = 10 * 60 * 1000
+
+function cleanActivityTitle(raw: string | null | undefined, botName: string): string | null {
+  if (typeof raw !== 'string') return null
+  const text = raw.replace(/\s+/g, ' ').trim()
+  if (!text || text === botName) return null
+  return text.slice(0, 80)
+}
+
+export function deriveTaskSummary(params: {
+  status: BotStatus
+  hostUnreachable?: boolean
+  activeTaskTitle?: string | null
+  specialty?: string
+}): string {
+  if (params.hostUnreachable) return '节点暂时不可达'
+  if (params.status === 'paused') return '已暂停运行'
+  if (params.status === 'waiting') {
+    return params.activeTaskTitle || '等待你的确认'
+  }
+  if (params.status === 'working') {
+    return params.activeTaskTitle || '正在处理任务'
+  }
+  const spec = typeof params.specialty === 'string' ? params.specialty.trim() : ''
+  return spec || '暂无进行中的任务'
+}
+
 export function inferBotStatus(
   bot: RawBotEntry,
   worktrees: readonly WorktreeRecord[],
-  liveSignals: readonly LiveAgentSignal[]
-): { status: BotStatus; unread: boolean; lastActivityAt: number | null } {
+  liveSignals: readonly LiveAgentSignal[],
+  now = Date.now()
+): { status: BotStatus; unread: boolean; lastActivityAt: number | null; activeTaskTitle: string | null } {
   let unread = false
   let lastActivityAt: number | null = null
   let inferred: BotStatus = bot.paused ? 'paused' : 'idle'
+  let bestTaskTitle: string | null = null
+  let bestTaskPriority = -1
+  let bestTaskAt = -1
+
+  const considerTask = (st: BotStatus, rawTitle: string | null | undefined, at: number | null | undefined): void => {
+    const title = cleanActivityTitle(rawTitle, bot.name)
+    if (!title) return
+    const priority = STATUS_PRIORITY[st]
+    const ts = typeof at === 'number' && Number.isFinite(at) ? at : 0
+    if (priority > bestTaskPriority || (priority === bestTaskPriority && ts >= bestTaskAt)) {
+      bestTaskPriority = priority
+      bestTaskAt = ts
+      bestTaskTitle = title
+    }
+  }
 
   const botWorktrees = worktrees.filter((w) => matchesBotWorktree(bot, w))
 
@@ -586,6 +659,10 @@ export function inferBotStatus(
         if (st && STATUS_PRIORITY[st] > STATUS_PRIORITY[inferred]) {
           inferred = st
         }
+        if (st === 'waiting' || st === 'working') {
+          const candidateTitle = ag.activity?.title || ag.conversationName
+          considerTask(st, candidateTitle, ag.updatedAt ?? wt.lastActivityAt)
+        }
         if (typeof ag.updatedAt === 'number' && Number.isFinite(ag.updatedAt)) {
           if (lastActivityAt === null || ag.updatedAt > lastActivityAt) {
             lastActivityAt = ag.updatedAt
@@ -597,6 +674,14 @@ export function inferBotStatus(
 
   if (!bot.paused) {
     for (const sig of liveSignals) {
+      if (
+        typeof sig.receivedAt === 'number' &&
+        Number.isFinite(sig.receivedAt) &&
+        now > 0 &&
+        now - sig.receivedAt > LIVE_SIGNAL_STALE_MS
+      ) {
+        continue
+      }
       const matchedByWorkspace = Boolean(sig.workspaceId && botWorktreeIds.has(sig.workspaceId))
       const matchedByTitle = Boolean(
         sig.title && (sig.title === bot.name || sig.title.includes(bot.name))
@@ -606,10 +691,15 @@ export function inferBotStatus(
       if (st && STATUS_PRIORITY[st] > STATUS_PRIORITY[inferred]) {
         inferred = st
       }
+      if (st === 'waiting' || st === 'working') {
+        considerTask(st, sig.title, sig.receivedAt)
+      }
     }
   }
 
-  return { status: inferred, unread, lastActivityAt }
+  // 仅当最终处于 waiting 或 working 状态时保留活跃任务标题，防止历史任务误展示
+  const activeTaskTitle = inferred === 'waiting' || inferred === 'working' ? bestTaskTitle : null
+  return { status: inferred, unread, lastActivityAt, activeTaskTitle }
 }
 
 export function countStatuses(bots: readonly BotItem[]): StatusCounts {
@@ -659,12 +749,28 @@ export function buildBotsSnapshot(params: {
     return (params.avatarAssets as Record<string, string>)[key]
   }
 
+  // 预统计每个 Bot 关联的内部群聊代理会话数，扣除后使单 Bot 会话数与浮层可点开的单聊数一致
+  const proxySessionsByBot = new Map<string, Set<string>>()
+  for (const dg of dbGroups) {
+    for (const ms of dg.memberSessions) {
+      if (!ms.botId || !ms.sessionId || !isGroupMemberProxySessionId(ms.sessionId)) continue
+      const msHost = ms.host || dg.host || 'local'
+      const key = buildMemberKey(msHost, ms.botId)
+      let set = proxySessionsByBot.get(key)
+      if (!set) {
+        set = new Set<string>()
+        proxySessionsByBot.set(key, set)
+      }
+      set.add(ms.sessionId)
+    }
+  }
+
   const items: BotItem[] = rawBots.map((raw) => {
     const meta = localMetaById.get(raw.id) ?? (raw.host === 'local' ? localMetaByName.get(raw.name) : undefined)
-    const avatar = meta?.avatar ?? null
+    const rawAvatar = meta?.avatar ?? null
     const agent = raw.agent !== 'unknown' ? raw.agent : meta?.agent ?? 'unknown'
-    const { emoji, accentColor } = deriveBotVisual(raw.name, avatar, raw.specialty)
-    const { status, unread, lastActivityAt } = inferBotStatus(raw, worktrees, liveSignals)
+    const { emoji, accentColor } = deriveBotVisual(raw.name, rawAvatar, raw.specialty)
+    const { status, unread, lastActivityAt, activeTaskTitle } = inferBotStatus(raw, worktrees, liveSignals, params.now ?? Date.now())
     const isRemote = raw.host !== 'local'
     const hostUnreachable = isRemote && unreachableSet.has(raw.host)
     // Current CLI worktree summaries identify bots by name, not by bot UUID.
@@ -673,97 +779,110 @@ export function buildBotsSnapshot(params: {
     const folderWorkspaceId = hostUnreachable || ambiguous ? null : findBotHomeFolderWorkspaceId(raw, worktrees)
 
     let avatarKey: string | null = null
+    let avatarVersion: string | null = meta?.avatarVersion ?? null
+    // 防止 BotItem.avatar 直接携带超长 data:image/ 内联内容导致广播超限
+    let avatar: string | null = rawAvatar && rawAvatar.startsWith('data:image/') ? 'inline-custom' : rawAvatar
+
     if (meta?.avatarDataUrl) {
       avatarKey = meta.avatarKey || `custom:${raw.id}`
       usedAvatarAssets[avatarKey] = meta.avatarDataUrl
-    } else if (avatar) {
-      const mascotId = parseMascotId(avatar)
+    } else if (meta?.avatarKey) {
+      // 允许独立传递 avatarKey（按需分块加载模式，快照不内联原图 Base64）
+      avatarKey = meta.avatarKey
+      const assetUrl = lookupAsset(avatarKey)
+      if (assetUrl) {
+        usedAvatarAssets[avatarKey] = assetUrl
+      }
+    } else if (rawAvatar) {
+      const mascotId = parseMascotId(rawAvatar)
       if (mascotId) {
         const key = `mascot:${mascotId}`
+        avatarKey = key
         const assetUrl = lookupAsset(key)
         if (assetUrl) {
-          avatarKey = key
           usedAvatarAssets[key] = assetUrl
         }
-      } else if (avatar.startsWith('data:image/')) {
+      } else if (rawAvatar.startsWith('data:image/')) {
         avatarKey = `custom:${raw.id}`
-        usedAvatarAssets[avatarKey] = avatar
+        if (!avatarVersion) avatarVersion = `inline-${rawAvatar.length}`
+        const assetUrl = lookupAsset(avatarKey)
+        if (assetUrl) {
+          usedAvatarAssets[avatarKey] = assetUrl
+        } else {
+          usedAvatarAssets[avatarKey] = rawAvatar
+        }
       }
     }
 
     const avatarColor = isHexColor(meta?.avatarColor)
       ? meta.avatarColor.trim()
-      : parseMascotId(avatar)
+      : parseMascotId(rawAvatar)
         ? DEFAULT_MASCOT_BG_COLOR
         : null
 
+    const memberKey = buildMemberKey(raw.host, raw.id)
+    const proxyCount = proxySessionsByBot.get(memberKey)?.size ?? 0
+    const directChatsCount = Math.max(raw.hasHomeChat ? 1 : 0, raw.chatsCount - proxyCount)
+    const roleLabel = deriveRoleLabel(raw.name, raw.specialty)
+    const taskSummary = deriveTaskSummary({
+      status,
+      hostUnreachable,
+      activeTaskTitle,
+      specialty: raw.specialty
+    })
+
     return {
       id: raw.id,
+      memberKey,
       name: raw.name,
       shortName: deriveShortName(raw.name),
       agent,
       avatar,
       avatarKey,
+      avatarVersion,
       avatarColor,
       emoji,
       accentColor,
+      roleLabel,
       specialty: raw.specialty,
+      taskSummary,
       paused: raw.paused,
       host: raw.host,
       hostLabel: isRemote ? raw.hostLabel : '本机',
       isRemote,
-      chatsCount: raw.chatsCount,
+      chatsCount: directChatsCount,
       hasHomeChat: raw.hasHomeChat,
       status,
       unread,
       lastActivityAt,
       groupId: null,
+      nativeGroupIds: [],
+      customGroupId: null,
       folderWorkspaceId,
       hostUnreachable
     }
   })
 
-  const assignedBotIds = new Set<string>()
-  const groups: BotGroup[] = []
-
-  // 1. User-defined custom groups take priority so panel edits are authoritative.
-  for (const cg of customGroups) {
-    const members: BotItem[] = []
-    for (const bot of items) {
-      if (assignedBotIds.has(bot.id)) continue
-      if (cg.botIds.includes(bot.id) || cg.botIds.includes(bot.name)) {
-        bot.groupId = cg.id
-        assignedBotIds.add(bot.id)
-        members.push(bot)
-      }
-    }
-    sortBots(members)
-    groups.push({
-      id: cg.id,
-      name: cg.name,
-      icon: cg.icon || '👥',
-      source: 'custom',
-      botIds: members.map((m) => m.id),
-      bots: members,
-      counts: countStatuses(members),
-      canOpenGroupChat: false
-    })
-  }
-
-  // 2. DB bot_groups for remaining bots.
+  // 1. 构建完整的 Orca 原生群聊关系（只读、多对多，绝不因自定义分组而丢失或隐藏）
+  const nativeGroups: BotGroup[] = []
   for (const dg of dbGroups) {
     const members: BotItem[] = []
     for (const bot of items) {
-      if (assignedBotIds.has(bot.id)) continue
-      if (dg.memberKeys.includes(bot.id) || dg.memberKeys.includes(bot.name) || dg.memberKeys.includes(`bot:${bot.name}`)) {
-        bot.groupId = dg.id
-        assignedBotIds.add(bot.id)
+      const matched =
+        dg.memberKeys.includes(bot.memberKey) ||
+        dg.memberKeys.includes(bot.id) ||
+        dg.memberKeys.includes(bot.name) ||
+        dg.memberKeys.includes(`bot:${bot.name}`)
+      if (matched) {
+        if (!bot.nativeGroupIds.includes(dg.id)) {
+          bot.nativeGroupIds.push(dg.id)
+        }
         members.push(bot)
       }
     }
     if (members.length === 0) continue
     sortBots(members)
-    groups.push({
+    nativeGroups.push({
       id: dg.id,
       name: dg.name,
       icon: dg.icon || '👥',
@@ -783,8 +902,48 @@ export function buildBotsSnapshot(params: {
     })
   }
 
-  // 3. Unassigned bots go into Solo Bots.
-  const soloBots = sortBots(items.filter((b) => !assignedBotIds.has(b.id)))
+  // 2. 构建自定义分组（仅在自定义分组内部互斥，不影响原生群聊关系）
+  const assignedCustomKeys = new Set<string>()
+  const customGroupList: BotGroup[] = []
+  for (const cg of customGroups) {
+    const members: BotItem[] = []
+    for (const bot of items) {
+      if (assignedCustomKeys.has(bot.memberKey)) continue
+      const matched =
+        cg.botIds.includes(bot.memberKey) ||
+        cg.botIds.includes(bot.id) ||
+        cg.botIds.includes(bot.name)
+      if (matched) {
+        bot.customGroupId = cg.id
+        assignedCustomKeys.add(bot.memberKey)
+        members.push(bot)
+      }
+    }
+    sortBots(members)
+    customGroupList.push({
+      id: cg.id,
+      name: cg.name,
+      icon: cg.icon || '👥',
+      source: 'custom',
+      botIds: members.map((m) => m.id),
+      bots: members,
+      counts: countStatuses(members),
+      canOpenGroupChat: false
+    })
+  }
+
+  // 向后兼容 groupId 字段：优先自定义分组，其次首个原生群聊
+  for (const bot of items) {
+    bot.groupId = bot.customGroupId ?? bot.nativeGroupIds[0] ?? null
+  }
+
+  const groups: BotGroup[] = [...customGroupList, ...nativeGroups]
+
+  // 3. 独立 Bot：既不在任何自定义分组、也不在任何原生群聊中
+  const soloBots = sortBots(items.filter((b) => !b.customGroupId && b.nativeGroupIds.length === 0))
+
+  // 去重后的唯一 Bot 成员库
+  const uniqueBots = sortBots([...items])
 
   // Host summary list
   const hostMap = new Map<string, HostNodeInfo>()
@@ -822,7 +981,9 @@ export function buildBotsSnapshot(params: {
   })
 
   return {
+    bots: uniqueBots,
     groups,
+    nativeGroups,
     soloBots,
     customGroups: customGroups.map((g) => ({ ...g, botIds: [...g.botIds] })),
     avatarAssets: usedAvatarAssets,

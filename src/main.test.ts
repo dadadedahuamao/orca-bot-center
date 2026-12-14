@@ -728,13 +728,17 @@ test('builds two-tier snapshot with custom groups taking precedence over db grou
   assert.equal(snapshot.groups[1].latestAuthor, '示例项目团队开发者')
   assert.equal(snapshot.groups[1].latestPreview, '示例任务已完成')
   assert.equal(snapshot.groups[1].memberSessions?.length, 2)
-  assert.deepEqual(snapshot.groups[1].botIds, ['id-dev'])
+  // 原生群聊完整保留全部成员，不因成员被编入自定义分组而丢失
+  assert.deepEqual(snapshot.groups[1].botIds, ['id-dev', 'id-design'])
+  assert.equal(snapshot.nativeGroups.length, 1)
+  assert.equal(snapshot.bots.length, 3)
   assert.equal(snapshot.groups[1].bots[0].avatarKey, 'custom:id-dev')
   assert.equal(snapshot.avatarAssets['custom:id-dev'], 'data:image/png;base64,AAAA')
   assert.equal(snapshot.groups[1].counts.waiting, 1)
   assert.equal(snapshot.soloBots.length, 1)
   assert.equal(snapshot.soloBots[0].id, 'id-solo')
   assert.equal(snapshot.hosts.length, 2)
+  // 唯一 Bot 总数仍为 3，不重复计数
   assert.equal(snapshot.counts.all, 3)
   assert.equal(snapshot.counts.waiting, 1)
 })
@@ -902,14 +906,18 @@ test('handles snapshot, saveCustomGroups, listChats, openChat, command and event
   assert.equal(openWorkspaceCalls.length, 1)
   assert.deepEqual(openWorkspaceCalls[0], { workspaceId: 'folder:demo-group-workspace' })
 
-  // Save custom group
+  // Save custom group — 原生群聊保留，自定义分组并存，唯一成员数不重复计数
   const saved = await worker.request('bots.saveCustomGroups', {
     groups: [{ id: 'group-1', name: '示例自定义组', icon: '⚡', botIds: ['bot-a'] }]
   })
   assert.equal(saved.ok, true)
-  assert.equal(saved.snapshot.groups.length, 1)
+  assert.equal(saved.snapshot.groups.length, 2)
+  assert.equal(saved.snapshot.nativeGroups.length, 1)
   assert.equal(saved.snapshot.groups[0].name, '示例自定义组')
   assert.equal(saved.snapshot.groups[0].canOpenGroupChat, false)
+  assert.equal(saved.snapshot.groups[1].id, 'db:group-1')
+  assert.equal(saved.snapshot.groups[1].canOpenGroupChat, true)
+  assert.equal(saved.snapshot.counts.all, 2)
   assert.equal(saved.snapshot.soloBots.length, 1)
   assert.ok(worker.posts.some((p) => p.event === 'bots.updated'))
 
@@ -1202,4 +1210,158 @@ test('enforces strict targetType isolation and blocks group-member proxy session
   assert.equal(cliCalls.some((c) => c.includes('bot-group-member-')), false)
 
   await worker.deactivate()
+})
+
+test('preserves avatarKey without inline dataUrl, strips inline dataUrl from BotItem.avatar, and supports 512 KiB chunked avatar RPC up to 2 MiB', async () => {
+  const twoMiB = new Uint8Array(2 * 1024 * 1024)
+  for (let i = 0; i < twoMiB.length; i += 4096) {
+    twoMiB[i] = (i / 4096) & 0xff
+  }
+  const overLimit = new Uint8Array(2 * 1024 * 1024 + 1)
+
+  const worker = await mountWorker({
+    default: (orca: OrcaWorkerApi) => activateWithDeps(orca, {
+      enablePolling: false,
+      readLocalBotMeta: async () => ({
+        byId: new Map([
+          ['bot-key-only', { id: 'bot-key-only', name: '前端江叙白', avatarKey: 'custom:bot-key-only', avatarVersion: '170000-420000' }],
+          ['bot-inline', { id: 'bot-inline', name: '内联头像Bot', avatar: 'data:image/png;base64,AAAA' }]
+        ]),
+        byName: new Map()
+      }),
+      readMascotAssets: async () => new Map(),
+      readDbBotGroups: async () => [],
+      readAvatarBuffer: async (key) => {
+        if (key === 'custom:bot-key-only') return { bytes: twoMiB, mime: 'image/png', version: 'v-2m' }
+        if (key === 'custom:too-big') return { bytes: overLimit, mime: 'image/png', version: 'v-big' }
+        return null
+      },
+      runOrcaCli: async (args) => {
+        if (args[1] === 'list') {
+          return cliJson({
+            bots: [
+              { id: 'bot-key-only', name: '前端江叙白', agent: 'claude', specialty: '前端开发与原型设计' },
+              { id: 'bot-inline', name: '内联头像Bot', agent: 'claude', specialty: '测试' }
+            ]
+          })
+        }
+        return cliJson({ worktrees: [] })
+      }
+    }),
+    deactivate
+  }, {
+    host: mockHost({ results: { 'agents.list': { agents: [] }, 'statusBar.update': { ok: true } } })
+  })
+
+  const snap = await worker.request('bots.snapshot', { force: true })
+  const keyOnly = snap.bots.find((b) => b.id === 'bot-key-only')
+  const inlineBot = snap.bots.find((b) => b.id === 'bot-inline')
+  assert.equal(keyOnly?.avatarKey, 'custom:bot-key-only')
+  assert.equal(keyOnly?.avatarVersion, '170000-420000')
+  assert.equal(keyOnly?.roleLabel, '前端')
+  assert.equal(inlineBot?.avatar, 'inline-custom')
+  assert.equal(inlineBot?.avatarKey, 'custom:bot-inline')
+
+  // 分块拉取 2 MiB 文件，验证正好 4 块且完整重组字节一致
+  const collected: number[] = []
+  let offset = 0
+  let chunks = 0
+  while (true) {
+    const res = await worker.request('bots.getAvatarChunk', { avatarKey: 'custom:bot-key-only', offset })
+    assert.equal(res.ok, true)
+    assert.equal(res.mime, 'image/png')
+    assert.equal(res.version, 'v-2m')
+    const decoded = Buffer.from(res.chunkBase64 || '', 'base64')
+    for (let i = 0; i < decoded.length; i += 1) collected.push(decoded[i])
+    chunks += 1
+    if (res.done) break
+    offset = res.nextOffset ?? 0
+  }
+  assert.equal(chunks, 4)
+  assert.equal(collected.length, twoMiB.length)
+  assert.equal(collected[0], twoMiB[0])
+  assert.equal(collected[4096], twoMiB[4096])
+
+  const tooBig = await worker.request('bots.getAvatarChunk', { avatarKey: 'custom:too-big' })
+  assert.equal(tooBig.ok, false)
+  assert.equal(tooBig.code, 'too_large')
+
+  const missing = await worker.request('bots.getAvatarChunk', { avatarKey: 'custom:missing' })
+  assert.equal(missing.ok, false)
+  assert.equal(missing.code, 'not_found')
+
+  const invalid = await worker.request('bots.getAvatarChunk', { avatarKey: '../etc/passwd' })
+  assert.equal(invalid.ok, false)
+  assert.equal(invalid.code, 'invalid_key')
+
+  await worker.deactivate()
+})
+
+test('keeps native groups intact when all members join custom groups and ignores done activity titles in taskSummary', () => {
+  const rawBots = [
+    { id: 'b1', name: '江叙白', agent: 'claude', paused: false, specialty: '前端界面开发', host: 'local', hostLabel: '本机', chatsCount: 2, hasHomeChat: true },
+    { id: 'b2', name: '沈知秋', agent: 'claude', paused: false, specialty: '自动化测试', host: 'local', hostLabel: '本机', chatsCount: 1, hasHomeChat: true }
+  ]
+  const dbGroups = parseDbBotGroups([
+    {
+      id: 'g-native-1',
+      record: JSON.stringify({
+        id: 'g-native-1',
+        name: '研发大群',
+        folderWorkspaceId: 'ws-native-1',
+        members: [{ botId: 'b1', sessionId: 'bot-group-member-1' }, { botId: 'b2', sessionId: 'bot-group-member-2' }]
+      })
+    },
+    {
+      id: 'g-native-2',
+      record: JSON.stringify({
+        id: 'g-native-2',
+        name: '前端专项群',
+        folderWorkspaceId: 'ws-native-2',
+        members: [{ botId: 'b1', sessionId: 'bot-group-member-3' }]
+      })
+    }
+  ])
+  const customGroups = [{ id: 'cg-dev', name: '开发相关', icon: '⚡', botIds: ['local::b1', 'local::b2'] }]
+  const worktrees: WorktreeRecord[] = [
+    {
+      worktreeId: 'folder:w1',
+      bot: '江叙白',
+      hostId: 'local',
+      agents: [{ state: 'working', activity: { title: '改造科技蓝宫格视图' }, updatedAt: 2000 }]
+    },
+    {
+      worktreeId: 'folder:w2',
+      bot: '沈知秋',
+      hostId: 'local',
+      agents: [{ state: 'done', activity: { title: '上周已完成的历史任务' }, updatedAt: 1000 }]
+    }
+  ]
+
+  const snap = buildBotsSnapshot({
+    rawBots,
+    localMetaById: new Map(),
+    localMetaByName: new Map(),
+    worktrees,
+    liveSignals: [],
+    dbGroups,
+    customGroups,
+    now: 5000
+  })
+
+  // 两个原生群聊都完整保留，且 b1 同时属于两个原生群聊和自定义分组，总成员数仍为 2
+  assert.equal(snap.nativeGroups.length, 2)
+  assert.equal(snap.groups.length, 3)
+  assert.equal(snap.bots.length, 2)
+  assert.equal(snap.counts.all, 2)
+  assert.equal(snap.soloBots.length, 0)
+
+  const b1 = snap.bots.find((b) => b.id === 'b1')!
+  const b2 = snap.bots.find((b) => b.id === 'b2')!
+  assert.deepEqual(b1.nativeGroupIds, ['db:g-native-1', 'db:g-native-2'])
+  assert.equal(b1.customGroupId, 'cg-dev')
+  assert.equal(b1.taskSummary, '改造科技蓝宫格视图')
+  // 已完成的旧任务标题不得出现在空闲态摘要中，应回落到职责
+  assert.equal(b2.status, 'idle')
+  assert.equal(b2.taskSummary, '自动化测试')
 })

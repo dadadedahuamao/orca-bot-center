@@ -16,16 +16,24 @@ export interface StatusCounts {
 
 export interface BotItem {
   id: string
+  /** 唯一成员身份键：`${host}::${id}`，避免跨节点同 ID 冲突。 */
+  memberKey: string
   name: string
   shortName: string
   agent: string
   avatar: string | null
   avatarKey: string | null
+  /** 头像版本标识（基于 mtimeMs 与 size 或内容哈希），用于前端缓存失效。 */
+  avatarVersion?: string | null
   avatarColor: string | null
   avatarUrl?: string | null
   emoji: string
   accentColor: string
+  /** 简短角色标签（如前端/后端/测试/设计等）。 */
+  roleLabel?: string
   specialty: string
+  /** 当前实时任务动态摘要（按状态优先级与时效生成）。 */
+  taskSummary: string
   paused: boolean
   host: string
   hostLabel: string
@@ -35,7 +43,12 @@ export interface BotItem {
   status: BotStatus
   unread: boolean
   lastActivityAt: number | null
+  /** 向后兼容的主展示分组 ID。 */
   groupId: string | null
+  /** 所属全部 Orca 原生群聊 ID（只读、支持多对多）。 */
+  nativeGroupIds: string[]
+  /** 所属自定义分组 ID（最多一个）。 */
+  customGroupId: string | null
   /** Bare ID of the unique botHome folder, never an arbitrary child workspace. */
   folderWorkspaceId?: string | null
   hostUnreachable?: boolean
@@ -92,17 +105,44 @@ export interface BotChatItem {
 }
 
 export interface BotsSnapshot {
+  /** 去重后的唯一 Bot 成员库。 */
+  bots: BotItem[]
+  /** 展示分组列表（自定义分组 + Orca 原生群聊，互不吞噬）。 */
   groups: BotGroup[]
+  /** 完整 Orca 原生群聊关系（只读，不因自定义分组而丢失）。 */
+  nativeGroups: BotGroup[]
+  /** 既未归属自定义分组也不在任何原生群聊中的独立 Bot。 */
   soloBots: BotItem[]
   customGroups: CustomGroupConfig[]
   avatarAssets: Record<string, string>
   hosts: HostNodeInfo[]
   unreachableHosts?: string[]
+  /** 基于唯一 Bot 成员库统计的状态数，绝不重复计数。 */
   counts: StatusCounts
   updatedAt: number
   /** Only a failed roster read. An empty list and an offline peer are valid results. */
   rosterError?: { code: 'cli_unavailable' | 'read_failed'; message: string }
   warnings: string[]
+}
+
+export interface GetAvatarChunkInput {
+  avatarKey: string
+  offset?: number
+  length?: number
+}
+
+export interface GetAvatarChunkOutput {
+  ok: boolean
+  avatarKey: string
+  mime?: string
+  chunkBase64?: string
+  offset?: number
+  nextOffset?: number
+  totalBytes?: number
+  done?: boolean
+  version?: string | null
+  code?: 'invalid_key' | 'not_found' | 'too_large' | 'read_failed'
+  message?: string
 }
 
 export interface OpenChatInput {
@@ -183,6 +223,8 @@ declare module 'orca' {
   interface PluginRequests {
     /** Fetch grouped bots, solo bots, host list, and realtime status counts. */
     'bots.snapshot': { input: { force?: boolean } | undefined; output: BotsSnapshot }
+    /** Fetch a single 512 KiB chunk of a bot avatar on demand. */
+    'bots.getAvatarChunk': { input: GetAvatarChunkInput; output: GetAvatarChunkOutput }
     /** Open a local Home Chat, a paired Bot workspace, or an exact chatId. */
     'bots.openChat': { input: OpenChatInput; output: OpenChatOutput }
     /** Open an Orca Bot Group chat directly from a group header. */
