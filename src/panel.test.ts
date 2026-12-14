@@ -1,7 +1,9 @@
 // Automated tests for panel filtering, rendering, and interactive state logic.
 import { assert, test } from 'orca/testing'
 import {
+  AI_ICON_STYLES,
   botOpenError,
+  buildGroupInspirationPrompt,
   buildListChatsPayload,
   buildOpenChatPayload,
   buildOpenGroupChatPayload,
@@ -13,12 +15,14 @@ import {
   GROUP_ICONS,
   isChatChildOpen,
   isChatParentOpen,
+  isCustomImageIcon,
   paginateList,
   renderAvatarInnerHtml,
   renderChatsDrawerHtml,
   renderGroupFilterOptionsHtml,
   renderGroupGlyphInnerHtml,
   renderHostOptionsHtml,
+  renderIconPickerPopoverHtml,
   renderIconPopoverHtml,
   renderManagerHtml,
   renderSectionsHtml,
@@ -26,7 +30,9 @@ import {
   renderTableViewHtml,
   reorderGroupIds,
   resolveGroupIconId,
-  S1_ICONS
+  resolveGroupIconValue,
+  S1_ICONS,
+  sanitizeUploadedSvgText
 } from './panel-core.js'
 
 const SAMPLE_SNAPSHOT = {
@@ -202,6 +208,13 @@ test('renders flat top-level groups alongside equal-weight 群聊 collapsible ro
   assert.equal(gridHtml.includes('<span>独立 Bot</span><span>1 位</span>'), false)
   assert.ok(gridHtml.includes('group-row-head s1-row-head chats-parent-head'))
   assert.ok(gridHtml.includes(`<span class="group-glyph s1-glyph chat-parent-glyph">${S1_ICONS.chatGroup}</span>`))
+  // 「群聊」默认图标为满幅渐变圆角层叠双聊天气泡矢量徽章（对齐自定义 AI 渐变徽章风格）
+  assert.ok(S1_ICONS.chatGroup.includes('class="chat-badge-svg"'))
+  assert.ok(S1_ICONS.chatGroup.includes('viewBox="0 0 64 64"'))
+  assert.ok(S1_ICONS.chatGroup.includes('id="bccChatBadgeBg"'))
+  assert.ok(S1_ICONS.chatGroup.includes('id="bccChatBadgeGlow"'))
+  assert.ok(S1_ICONS.chatGroup.includes('id="bccChatBubbleFront"'))
+  assert.ok(S1_ICONS.chatGroup.includes('id="bccChatBubbleBack"'))
   assert.ok(gridHtml.includes('<span class="group-name s1-group-name">群聊</span>'))
   assert.ok(gridHtml.includes('<span class="group-count s1-count">1</span>'))
   assert.ok(gridHtml.includes('<span class="group-name s1-group-name">独立 Bot</span>'))
@@ -632,4 +645,139 @@ test('renders flat top-level custom groups and equal-weight 群聊 collapsible r
   assert.deepEqual(chatsOnly.map((s) => s.id), ['db:workshop', 'db:sync'])
   const optsHtml = renderGroupFilterOptionsHtml(snap, 'chats')
   assert.ok(optsHtml.includes('<option value="chats" selected>群聊 (2)</option>'))
+})
+
+test('renders custom image/SVG group icons across main row, sidebar list, and picker button while keeping 12 presets backward compatible', () => {
+  const customPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+  assert.equal(isCustomImageIcon(customPng), true)
+  assert.equal(isCustomImageIcon('javascript:alert(1)'), false)
+  assert.equal(isCustomImageIcon('data:text/html;base64,PHNjcmlwdD4='), false)
+
+  // 前端 SVG 上传清洗：拦截 script/foreignObject/onload/onerror/javascript:/外链 image href
+  const dirtyUpload = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" onload="alert(1)"><script>evil()</script><foreignObject><div/></foreignObject><image href="https://evil.example/a.png"/><rect width="64" height="64" rx="14" fill="#2563eb" onerror="alert(2)"/></svg>`
+  const cleanUploadUrl = sanitizeUploadedSvgText(dirtyUpload)
+  assert.ok(cleanUploadUrl && cleanUploadUrl.startsWith('data:image/svg+xml;base64,'))
+  const decodedUpload = Buffer.from(cleanUploadUrl.slice('data:image/svg+xml;base64,'.length), 'base64').toString('utf8')
+  assert.equal(/<script|<foreignObject|<image|onload|onerror|evil\.example/i.test(decodedUpload), false)
+
+  // 既有 12 款预设键全部向下兼容
+  for (const preset of GROUP_ICONS) {
+    assert.equal(resolveGroupIconId({ name: '测试组', icon: preset.id }), preset.id)
+    assert.equal(resolveGroupIconValue({ name: '测试组', icon: preset.id }), preset.id)
+    assert.ok(renderGroupGlyphInnerHtml({ name: '测试组', icon: preset.id }).includes('<svg'))
+  }
+
+  // 自定义图片图标在主面板折叠行 / 弹窗左侧分组列表 / 弹窗右侧图标触发按钮三处均通过 <img> 渲染并带 is-art 类
+  const b1 = SAMPLE_SNAPSHOT.groups[0].bots[0]
+  const customSnap = {
+    ...SAMPLE_SNAPSHOT,
+    bots: [b1],
+    soloBots: [],
+    groups: [
+      { id: 'cg-art', name: '品牌创意', icon: customPng, source: 'custom', botIds: [b1.id], bots: [b1], counts: { all: 1, waiting: 0, working: 1, idle: 0, paused: 0 } },
+      { id: 'cg-code', name: '开发相关', icon: 'code', source: 'custom', botIds: [], bots: [], counts: { all: 0, waiting: 0, working: 0, idle: 0, paused: 0 } }
+    ],
+    customGroups: [
+      { id: 'cg-art', name: '品牌创意', icon: customPng, botIds: [b1.id] },
+      { id: 'cg-code', name: '开发相关', icon: 'code', botIds: [] }
+    ]
+  }
+  const mainState = { ...createInitialPanelState('grid'), loading: false, snapshot: customSnap }
+  const mainHtml = renderSectionsHtml(getVisibleSections(customSnap, mainState), mainState)
+  assert.ok(mainHtml.includes(`<span class="group-glyph s1-glyph is-art"><img class="group-custom-icon-img" src="${customPng}"`))
+
+  const mgrHtml = renderManagerHtml(
+    customSnap.customGroups,
+    customSnap.bots,
+    customSnap,
+    {},
+    'cg-art',
+    null,
+    'all',
+    { iconPopoverGroupId: 'cg-art' }
+  )
+  assert.ok(mgrHtml.includes(`nav-glyph manager-nav-icon is-art"><img class="group-custom-icon-img" src="${customPng}"`))
+  assert.ok(mgrHtml.includes('icon-picker-trigger open'))
+  assert.ok(mgrHtml.includes(`icon-picker-glyph is-art"><img class="group-custom-icon-img" src="${customPng}"`))
+  assert.equal(resolveGroupIconValue(customSnap.customGroups[0]), customPng)
+
+  // 三合一图标选择浮层 3 个 Tab 完整结构核验（预设 / AI 生成含双预览与脱敏 API 配置 / 本地上传）
+  assert.equal(AI_ICON_STYLES.length, 4)
+  assert.ok(buildGroupInspirationPrompt('开发相关').includes('代码齿轮'))
+
+  const presetPop = renderIconPickerPopoverHtml({ tab: 'preset', activeIconId: 'code', groupName: '开发相关', groupCount: 5 })
+  assert.ok(presetPop.includes('预设图标'))
+  assert.ok(presetPop.includes('AI 生成'))
+  assert.ok(presetPop.includes('本地上传'))
+  assert.equal((presetPop.match(/data-pick-icon="/g) || []).length, 12)
+
+  const aiLoadingPop = renderIconPickerPopoverHtml({
+    tab: 'ai',
+    aiStatus: 'loading',
+    aiStyle: 'vector',
+    groupName: '公共',
+    groupCount: 2,
+    apiConfig: { mode: 'vector', baseUrl: 'https://api.openai.com/v1', model: 'gpt-image-1', hasApiKey: false, maskedApiKey: '' }
+  })
+  assert.ok(aiLoadingPop.includes('skeleton-square'))
+  assert.ok(aiLoadingPop.includes('spin-ring'))
+  assert.ok(aiLoadingPop.includes('正在调用本机 AI 实时创作图标'))
+  assert.ok(aiLoadingPop.includes('45 秒'))
+  assert.ok(aiLoadingPop.includes('当前：本机 AI 矢量模式（免配置）'))
+
+  const aiErrorPop = renderIconPickerPopoverHtml({
+    tab: 'ai',
+    aiStatus: 'idle',
+    aiError: '本机 AI 引擎调用失败（codex 调用超时（45秒）），请重试或配置生图 API Key',
+    aiStyle: '3d',
+    groupName: '公共',
+    groupCount: 2
+  })
+  assert.ok(aiErrorPop.includes('ai-error-banner'))
+  assert.ok(aiErrorPop.includes('本机 AI 引擎调用失败（codex 调用超时（45秒）），请重试或配置生图 API Key'))
+  assert.equal(aiErrorPop.includes('preview-64-wrap'), false)
+
+  const aiLocalReadyPop = renderIconPickerPopoverHtml({
+    tab: 'ai',
+    aiStatus: 'ready',
+    aiStyle: 'cartoon',
+    aiDataUrl: cleanUploadUrl,
+    aiEngineLabel: '由本机 Codex AI 实时创作',
+    groupName: '公共',
+    groupCount: 2
+  })
+  assert.ok(aiLocalReadyPop.includes('data-ai-engine-source="1"'))
+  assert.ok(aiLocalReadyPop.includes('由本机 Codex AI 实时创作'))
+
+  const aiReadyPop = renderIconPickerPopoverHtml({
+    tab: 'ai',
+    aiStatus: 'ready',
+    aiStyle: '3d',
+    aiDataUrl: cleanUploadUrl,
+    aiEngineLabel: '由生图 API（gpt-image-1）实时生成',
+    groupName: '公共',
+    groupCount: 2,
+    apiConfigOpen: true,
+    apiConfig: { mode: 'api', baseUrl: 'https://api.openai.com/v1', model: 'gpt-image-1', hasApiKey: true, maskedApiKey: 'sk-p****3210' }
+  })
+  assert.ok(aiReadyPop.includes('preview-64-wrap'))
+  assert.ok(aiReadyPop.includes('mini-22-wrap'))
+  assert.ok(aiReadyPop.includes('分组行 26px 缩略效果'))
+  assert.ok(aiReadyPop.includes('由生图 API（gpt-image-1）实时生成'))
+  assert.ok(aiReadyPop.includes('重新生成'))
+  assert.ok(aiReadyPop.includes('使用此图标'))
+  assert.ok(aiReadyPop.includes('当前：API 彩图模式（高清生图）'))
+  assert.ok(aiReadyPop.includes('type="password"'))
+  assert.ok(aiReadyPop.includes('sk-p****3210'))
+  assert.equal(aiReadyPop.includes('api-config-panel hidden'), false)
+
+  const uploadEmptyPop = renderIconPickerPopoverHtml({ tab: 'upload', groupName: '公共', groupCount: 2 })
+  assert.ok(uploadEmptyPop.includes('upload-dropzone'))
+  assert.ok(uploadEmptyPop.includes('PNG / JPG / WebP / SVG'))
+
+  const uploadReadyPop = renderIconPickerPopoverHtml({ tab: 'upload', uploadDataUrl: customPng, groupName: '公共', groupCount: 2 })
+  assert.ok(uploadReadyPop.includes('preview-64-wrap'))
+  assert.ok(uploadReadyPop.includes('mini-22-wrap'))
+  assert.ok(uploadReadyPop.includes('替换图片'))
+  assert.ok(uploadReadyPop.includes('使用此图标'))
 })

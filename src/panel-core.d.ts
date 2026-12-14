@@ -4,10 +4,16 @@ export const GROUP_MEMBER_PROXY_SESSION_PREFIX: string
 export const CHATS_PARENT_COLLAPSE_KEY: string
 export const PAGE_SIZE_OPTIONS: number[]
 export const GROUP_ICONS: Array<{ id: string; label: string; svg: string }>
+export const AI_ICON_STYLES: Array<{ id: string; label: string }>
 export const S1_ICONS: Record<string, string>
+export function isCustomImageIcon(icon: unknown): boolean
+export function sanitizeUploadedSvgText(rawSvg: string): string | null
+export function buildGroupInspirationPrompt(groupName?: string): string
 export function resolveGroupIconId(group: any): string
+export function resolveGroupIconValue(group: any): string
 export function renderGroupGlyphInnerHtml(group: any): string
 export function renderIconPopoverHtml(activeIconId: string): string
+export function renderIconPickerPopoverHtml(pickerState?: any): string
 export function isGroupMemberProxySessionId(sessionId: unknown): boolean
 export function isChatParentOpen(collapsed: Record<string, boolean> | null | undefined): boolean
 export function isChatChildOpen(collapsed: Record<string, boolean> | null | undefined, groupId: string): boolean
@@ -45,5 +51,6 @@ export function renderManagerHtml(
     createError?: string
     createInputValue?: string
     readonlyExpanded?: boolean
+    iconPopoverGroupId?: string | null
   }
 ): string

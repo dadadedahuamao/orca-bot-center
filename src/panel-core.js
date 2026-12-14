@@ -84,11 +84,228 @@ export const GROUP_ICONS = [
 
 const GROUP_ICON_MAP = new Map(GROUP_ICONS.map((item) => [item.id, item]))
 
+export const AI_ICON_STYLES = [
+  { id: 'vector', label: '极简矢量' },
+  { id: 'cartoon', label: '扁平卡通' },
+  { id: '3d', label: '3D 质感' },
+  { id: 'pixel', label: '像素徽章' }
+]
+
+const MAX_CUSTOM_ICON_DATA_URL_LEN = 48 * 1024
+const CUSTOM_ICON_DATA_URL_RE = /^data:image\/(?:png|webp|jpeg|svg\+xml);base64,[A-Za-z0-9+/=]+$/
+
+/** 判断分组 icon 字段是否为安全的自定义图片 / AI SVG Data URL。 */
+export function isCustomImageIcon(icon) {
+  if (typeof icon !== 'string') return false
+  const trimmed = icon.trim()
+  return trimmed.length > 0 && trimmed.length <= MAX_CUSTOM_ICON_DATA_URL_LEN && CUSTOM_ICON_DATA_URL_RE.test(trimmed)
+}
+
+/** 将 UTF-8 字符串安全编码为 base64（兼容浏览器与 Node.js 单测环境）。 */
+function encodeUtf8Base64(text) {
+  if (typeof Buffer !== 'undefined' && typeof Buffer.from === 'function') {
+    return Buffer.from(text, 'utf8').toString('base64')
+  }
+  const bytes = new TextEncoder().encode(text)
+  let binary = ''
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i])
+  }
+  return btoa(binary)
+}
+
+const FRONTEND_ALLOWED_SVG_TAGS = new Set([
+  'svg', 'defs', 'lineargradient', 'radialgradient', 'stop', 'clippath', 'mask', 'g',
+  'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon', 'path', 'title', 'desc'
+])
+
+const FRONTEND_DANGEROUS_SVG_TAGS = [
+  'script', 'foreignobject', 'iframe', 'object', 'embed', 'style',
+  'animate', 'animatemotion', 'animatetransform', 'set', 'handler',
+  'audio', 'video', 'metadata', 'image', 'feimage', 'use', 'a', 'link', 'meta'
+]
+
+const FRONTEND_ALLOWED_SVG_ATTRS = new Set([
+  'xmlns', 'viewbox', 'width', 'height', 'fill', 'fill-opacity', 'fill-rule',
+  'clip-rule', 'clip-path', 'mask', 'stroke', 'stroke-width', 'stroke-opacity',
+  'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'stroke-dashoffset',
+  'stroke-miterlimit', 'opacity', 'd', 'x', 'y', 'x1', 'y1', 'x2', 'y2',
+  'cx', 'cy', 'r', 'rx', 'ry', 'fx', 'fy', 'dx', 'dy', 'points', 'transform',
+  'id', 'offset', 'stop-color', 'stop-opacity', 'gradientunits',
+  'gradienttransform', 'spreadmethod', 'preserveaspectratio'
+])
+
+const FRONTEND_CANONICAL_ATTRS = {
+  viewbox: 'viewBox',
+  gradientunits: 'gradientUnits',
+  gradienttransform: 'gradientTransform',
+  spreadmethod: 'spreadMethod',
+  preserveaspectratio: 'preserveAspectRatio'
+}
+
+const FRONTEND_CANONICAL_TAGS = {
+  lineargradient: 'linearGradient',
+  radialgradient: 'radialGradient',
+  clippath: 'clipPath'
+}
+
+function decodeSvgEntities(value) {
+  return String(value || '')
+    .replace(/&#x([0-9a-f]+);?/gi, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16) || 32))
+    .replace(/&#(\d+);?/g, (_, dec) => String.fromCharCode(Number.parseInt(dec, 10) || 32))
+    .replace(/&colon;/gi, ':')
+    .replace(/&tab;/gi, '\t')
+    .replace(/&newline;/gi, '\n')
+}
+
+function isFrontendSafeSvgAttr(attrLower, rawVal) {
+  const val = String(rawVal || '').trim()
+  if (!val) return false
+  if (attrLower === 'xmlns') return val === 'http://www.w3.org/2000/svg'
+  const compact = decodeSvgEntities(val).replace(/[\u0000-\u001f\s]+/g, '').toLowerCase()
+  if (
+    compact.includes('javascript:') ||
+    compact.includes('vbscript:') ||
+    compact.includes('data:') ||
+    compact.includes('expression(') ||
+    compact.includes('http://') ||
+    compact.includes('https://') ||
+    compact.includes('//')
+  ) {
+    return false
+  }
+  const urls = val.match(/url\s*\(([^)]*)\)/gi)
+  if (urls) {
+    for (const u of urls) {
+      const inner = u.replace(/^url\s*\(\s*['"]?/, '').replace(/['"]?\s*\)$/, '').trim()
+      if (!/^#[A-Za-z_][A-Za-z0-9_-]*$/.test(inner)) return false
+    }
+  }
+  if (attrLower === 'id') return /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(val)
+  if (attrLower === 'viewbox') return /^-?\d+(?:\.\d+)?\s+-?\d+(?:\.\d+)?\s+\d+(?:\.\d+)?\s+\d+(?:\.\d+)?$/.test(val)
+  return true
+}
+
+/**
+ * 前端严格白名单 SVG 清洗（用于本地 SVG 文件上传）：
+ * 剥离 <script>/<foreignObject>/<image>/on* 事件/javascript:/外链 URL，
+ * 并转为安全的 data:image/svg+xml;base64,... 字符串（限 32KB 以内）。
+ */
+export function sanitizeUploadedSvgText(rawSvg) {
+  if (typeof rawSvg !== 'string') return null
+  const trimmed = rawSvg.trim()
+  const startIdx = trimmed.search(/<svg\b/i)
+  const endIdx = trimmed.toLowerCase().lastIndexOf('</svg>')
+  if (startIdx === -1 || endIdx === -1 || endIdx < startIdx) return null
+
+  let source = trimmed
+    .slice(startIdx, endIdx + 6)
+    .replace(/<\?[\s\S]*?\?>/g, '')
+    .replace(/<!DOCTYPE[\s\S]*?>/gi, '')
+    .replace(/<!\[CDATA\[[\s\S]*?\]\]>/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+
+  for (let pass = 0; pass < 3; pass += 1) {
+    const before = source
+    for (const tag of FRONTEND_DANGEROUS_SVG_TAGS) {
+      source = source
+        .replace(new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}\\s*>`, 'gi'), '')
+        .replace(new RegExp(`<${tag}\\b[^>]*\\/?>`, 'gi'), '')
+    }
+    if (source === before) break
+  }
+
+  const tagRe = /<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)([^<>]*?)(\/?)>/g
+  const parts = []
+  let sawSvg = false
+  let hasVisual = false
+  let m
+  while ((m = tagRe.exec(source)) !== null) {
+    const isClose = m[1] === '/'
+    const tagLower = m[2].toLowerCase()
+    const rawAttrs = m[3] || ''
+    const isSelf = m[4] === '/'
+    if (!FRONTEND_ALLOWED_SVG_TAGS.has(tagLower)) continue
+    const canonicalTag = FRONTEND_CANONICAL_TAGS[tagLower] || tagLower
+    if (isClose) {
+      parts.push(`</${canonicalTag}>`)
+      continue
+    }
+    if (tagLower === 'svg') {
+      if (sawSvg) continue
+      sawSvg = true
+    } else if (['rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon', 'path'].includes(tagLower)) {
+      hasVisual = true
+    }
+
+    const cleanAttrs = []
+    let hasXmlns = false
+    let hasViewBox = false
+    const attrRe = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g
+    let am
+    while ((am = attrRe.exec(rawAttrs)) !== null) {
+      const attrLower = am[1].toLowerCase()
+      const attrVal = am[2] ?? am[3] ?? am[4] ?? ''
+      if (attrLower.startsWith('on') || attrLower === 'href' || attrLower === 'xlink:href' || attrLower === 'style') continue
+      if (!FRONTEND_ALLOWED_SVG_ATTRS.has(attrLower)) continue
+      if (!isFrontendSafeSvgAttr(attrLower, attrVal)) continue
+      if (attrLower === 'xmlns') hasXmlns = true
+      if (attrLower === 'viewbox') hasViewBox = true
+      const canonicalAttr = FRONTEND_CANONICAL_ATTRS[attrLower] || attrLower
+      cleanAttrs.push(`${canonicalAttr}="${escapeHtml(attrVal)}"`)
+    }
+    if (tagLower === 'svg') {
+      if (!hasXmlns) cleanAttrs.unshift('xmlns="http://www.w3.org/2000/svg"')
+      if (!hasViewBox) cleanAttrs.push('viewBox="0 0 64 64"')
+    }
+    parts.push(`<${canonicalTag}${cleanAttrs.length ? ' ' + cleanAttrs.join(' ') : ''}${isSelf ? '/>' : '>'}`)
+  }
+
+  if (!sawSvg || !hasVisual) return null
+  const cleaned = parts.join('')
+  if (!cleaned.startsWith('<svg') || !cleaned.endsWith('</svg>')) return null
+  const withoutXmlns = cleaned.replace(/xmlns="http:\/\/www\.w3\.org\/2000\/svg"/g, '')
+  if (/<script\b|<foreignobject\b|<image\b|<iframe\b|\bon[a-z]+\s*=|javascript:|vbscript:|https?:\/\//i.test(withoutXmlns)) {
+    return null
+  }
+  const dataUrl = `data:image/svg+xml;base64,${encodeUtf8Base64(cleaned)}`
+  if (dataUrl.length > MAX_CUSTOM_ICON_DATA_URL_LEN) return null
+  return dataUrl
+}
+
+/** 根据分组名称一键生成贴合语境的图标描述灵感。 */
+export function buildGroupInspirationPrompt(groupName) {
+  const name = typeof groupName === 'string' ? groupName.trim() : ''
+  if (!name) return '蓝白极简协作地球仪，清爽科技质感'
+  if (/开发|研发|工程|技术|代码|前端|后端|测试|dev|code/i.test(name)) {
+    return '靛蓝极简代码齿轮徽章，现代研发工具质感'
+  }
+  if (/公共|全局|通用|总部|综合|public|common/i.test(name)) {
+    return '蓝白极简协作地球仪，清爽科技质感'
+  }
+  if (/安全|审计|风控|权限|shield|sec/i.test(name)) {
+    return '翠绿极简科技护盾徽章，稳重现代质感'
+  }
+  if (/数据|分析|报表|库|data|bi/i.test(name)) {
+    return '深蓝渐变数据柱状图徽章，清晰几何质感'
+  }
+  if (/设计|视觉|原型|创意|design|ui|ux/i.test(name)) {
+    return '紫粉渐变调色画板徽章，轻盈创意质感'
+  }
+  if (/运维|部署|终端|监控|ops|devops/i.test(name)) {
+    return '青蓝极简终端控制台徽章，利落工程质感'
+  }
+  if (/归档|文档|知识|阅读|doc|wiki/i.test(name)) {
+    return '暖琥珀极简知识文件夹徽章，精致清晰质感'
+  }
+  return `${name}主题极简渐变徽章，清爽现代工具质感`
+}
+
 // 方案一（Linear / Apple 极简无框轻层级风）全套精致单色线性 SVG 图标集（0 廉价 Emoji）
 export const S1_ICONS = {
   drag: '<svg width="12" height="14" viewBox="0 0 12 14" fill="none" aria-hidden="true"><circle cx="4" cy="3" r="1.05" fill="currentColor"/><circle cx="8" cy="3" r="1.05" fill="currentColor"/><circle cx="4" cy="7" r="1.05" fill="currentColor"/><circle cx="8" cy="7" r="1.05" fill="currentColor"/><circle cx="4" cy="11" r="1.05" fill="currentColor"/><circle cx="8" cy="11" r="1.05" fill="currentColor"/></svg>',
   chevron: '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M5.25 3.5L8.75 7L5.25 10.5" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-  chatGroup: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.8 4.8C2.8 3.8 3.6 3 4.6 3H10.4C11.4 3 12.2 3.8 12.2 4.8V8.4C12.2 9.4 11.4 10.2 10.4 10.2H6.5L4 12.2V10.2H4.6C3.6 10.2 2.8 9.4 2.8 8.4V4.8Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/><path d="M12.2 6.2H12.6C13.4 6.2 14 6.8 14 7.6V10.6C14 11.4 13.4 12 12.6 12H12.2V13.4L10.4 12H8.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  chatGroup: '<svg class="chat-badge-svg" width="26" height="26" viewBox="0 0 64 64" fill="none" aria-hidden="true"><defs><linearGradient id="bccChatBadgeBg" x1="4" y1="2" x2="60" y2="62" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#10b981"/><stop offset="44%" stop-color="#06b6d4"/><stop offset="100%" stop-color="#3b5bdb"/></linearGradient><radialGradient id="bccChatBadgeGlow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(20 10) rotate(24) scale(36 22)"><stop offset="0%" stop-color="#ffffff" stop-opacity="0.42"/><stop offset="60%" stop-color="#ffffff" stop-opacity="0.1"/><stop offset="100%" stop-color="#ffffff" stop-opacity="0"/></radialGradient><linearGradient id="bccChatBubbleBack" x1="28" y1="24" x2="52" y2="50" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#ffffff" stop-opacity="0.74"/><stop offset="100%" stop-color="#ccfbf1" stop-opacity="0.46"/></linearGradient><linearGradient id="bccChatBubbleFront" x1="12" y1="14" x2="44" y2="44" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#ffffff"/><stop offset="100%" stop-color="#e0f7fa"/></linearGradient></defs><rect width="64" height="64" rx="15" fill="url(#bccChatBadgeBg)"/><rect width="64" height="64" rx="15" fill="url(#bccChatBadgeGlow)"/><rect x="1.25" y="1.25" width="61.5" height="61.5" rx="13.8" stroke="#ffffff" stroke-opacity="0.26" stroke-width="1.5"/><path d="M31 24.5H46.5C50.1 24.5 53 27.4 53 31V38.5C53 41.8 50.5 44.5 47.3 44.9L49 49.4C49.3 50.2 48.4 50.9 47.7 50.4L41.8 45H31C27.4 45 24.5 42.1 24.5 38.5V31C24.5 27.4 27.4 24.5 31 24.5Z" transform="translate(0 2)" fill="#0f172a" fill-opacity="0.16"/><path d="M31 24.5H46.5C50.1 24.5 53 27.4 53 31V38.5C53 41.8 50.5 44.5 47.3 44.9L49 49.4C49.3 50.2 48.4 50.9 47.7 50.4L41.8 45H31C27.4 45 24.5 42.1 24.5 38.5V31C24.5 27.4 27.4 24.5 31 24.5Z" fill="url(#bccChatBubbleBack)" stroke="#ffffff" stroke-opacity="0.48" stroke-width="1.1"/><path d="M19 14H37.5C41.9 14 45.5 17.6 45.5 22V31.5C45.5 35.9 41.9 39.5 37.5 39.5H24.2L16.7 44.7C15.9 45.2 14.9 44.5 15.1 43.6L16.5 39.2C13.3 38.2 11 35.1 11 31.5V22C11 17.6 14.6 14 19 14Z" transform="translate(0 2.4)" fill="#0f172a" fill-opacity="0.2"/><path d="M19 14H37.5C41.9 14 45.5 17.6 45.5 22V31.5C45.5 35.9 41.9 39.5 37.5 39.5H24.2L16.7 44.7C15.9 45.2 14.9 44.5 15.1 43.6L16.5 39.2C13.3 38.2 11 35.1 11 31.5V22C11 17.6 14.6 14 19 14Z" fill="url(#bccChatBubbleFront)"/><circle cx="21.45" cy="26.8" r="2.55" fill="#10b981"/><circle cx="28.25" cy="26.8" r="2.55" fill="#0891b2"/><circle cx="35.05" cy="26.8" r="2.55" fill="#3b5bdb"/></svg>',
   chat: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.8 4.8C2.8 3.8 3.6 3 4.6 3H11.4C12.4 3 13.2 3.8 13.2 4.8V9.2C13.2 10.2 12.4 11 11.4 11H6.8L4 13.2V11H4.6C3.6 11 2.8 10.2 2.8 9.2V4.8Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/></svg>',
   arrowUpRight: '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3.5 8.5L8.5 3.5M8.5 3.5H4.5M8.5 3.5V7.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   arrowRight: '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.5 6H9.5M9.5 6L6.7 3.2M9.5 6L6.7 8.8" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>',
@@ -97,6 +314,13 @@ export const S1_ICONS = {
   plus: '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M6 2.2V9.8M2.2 6H9.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
   check: '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.5 6.2L4.9 8.6L9.5 3.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   alertCircle: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6.2" stroke="currentColor" stroke-width="1.5"/><path d="M8 4.8V8.5M8 11.1H8.01" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
+  gridTab: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2.2" y="2.2" width="4.6" height="4.6" rx="1.1" stroke="currentColor" stroke-width="1.45"/><rect x="9.2" y="2.2" width="4.6" height="4.6" rx="1.1" stroke="currentColor" stroke-width="1.45"/><rect x="2.2" y="9.2" width="4.6" height="4.6" rx="1.1" stroke="currentColor" stroke-width="1.45"/><rect x="9.2" y="9.2" width="4.6" height="4.6" rx="1.1" stroke="currentColor" stroke-width="1.45"/></svg>',
+  aiSparkTab: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2L9.4 5.9L13.4 7.3L9.4 8.7L8 12.6L6.6 8.7L2.6 7.3L6.6 5.9L8 2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M12.6 2.3L13.1 3.7L14.5 4.2L13.1 4.7L12.6 6.1L12.1 4.7L10.7 4.2L12.1 3.7L12.6 2.3Z" fill="currentColor"/></svg>',
+  uploadTab: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 10.5V3.2M8 3.2L5.2 6M8 3.2L10.8 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M3 10.8V12C3 12.6 3.5 13 4.1 13H11.9C12.5 13 13 12.6 13 12V10.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  uploadLarge: '<svg width="18" height="18" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 10.8V3.2M8 3.2L5 6.2M8 3.2L11 6.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.8 10.8V12C2.8 12.6 3.3 13.1 3.9 13.1H12.1C12.7 13.1 13.2 12.6 13.2 12V10.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  closeX: '<svg width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M3.5 3.5L10.5 10.5M10.5 3.5L3.5 10.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  refreshSm: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13.2 8A5.2 5.2 0 1 1 11.7 4.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M11.8 2.2V4.7H9.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  chevronUpSm: '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.8 7.5L6 4.3L9.2 7.5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   bot: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="3" y="4.5" width="10" height="8.2" rx="2.4" stroke="currentColor" stroke-width="1.45"/><path d="M8 2.2V4.5M5.8 8.6H5.85M10.2 8.6H10.25" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>',
   globe: GROUP_ICON_MAP.get('globe').svg,
   code: GROUP_ICON_MAP.get('code').svg,
@@ -114,9 +338,13 @@ export const S1_ICONS = {
 
 /**
  * 解析分组对应的 12 款线性图标 ID（彻底杜绝任何廉价 Emoji 残留）。
+ * 若当前分组使用自定义图片 / AI SVG Data URL，返回 'custom'。
  */
 export function resolveGroupIconId(group) {
   const rawIcon = typeof group?.icon === 'string' ? group.icon.trim() : ''
+  if (isCustomImageIcon(rawIcon)) {
+    return 'custom'
+  }
   if (rawIcon && GROUP_ICON_MAP.has(rawIcon)) {
     return rawIcon
   }
@@ -140,9 +368,24 @@ export function resolveGroupIconId(group) {
 }
 
 /**
- * 渲染分组精致单色线性 SVG 图标（0 廉价 Emoji）。
+ * 解析可持久化的分组图标值：自定义 Data URL 原样保留，其余归一为 12 款预设键。
+ */
+export function resolveGroupIconValue(group) {
+  const rawIcon = typeof group?.icon === 'string' ? group.icon.trim() : ''
+  if (isCustomImageIcon(rawIcon)) return rawIcon
+  const id = resolveGroupIconId(group)
+  return GROUP_ICON_MAP.has(id) ? id : 'layers'
+}
+
+/**
+ * 统一渲染分组图标（支持 12 款线性预设 SVG 与自定义圆角图片 / 安全 base64 SVG）。
+ * 所有自定义图与 AI SVG 均通过 <img> 渲染，杜绝内联不可信 SVG DOM。
  */
 export function renderGroupGlyphInnerHtml(group) {
+  const rawIcon = typeof group?.icon === 'string' ? group.icon.trim() : ''
+  if (isCustomImageIcon(rawIcon)) {
+    return `<img class="group-custom-icon-img" src="${escapeHtml(rawIcon)}" alt="${escapeHtml(group?.name || '分组图标')}" />`
+  }
   const iconId = resolveGroupIconId(group)
   if (iconId === 'bot') return S1_ICONS.bot
   if (iconId === 'chatGroup') return S1_ICONS.chatGroup
@@ -151,10 +394,10 @@ export function renderGroupGlyphInnerHtml(group) {
 }
 
 /**
- * 渲染 4×3 共 12 款线性 SVG 图标选择器浮层内容。
+ * 渲染 4×3 共 12 款线性 SVG 预设网格内容（兼容旧单测，同时附带中文标签对齐三合一原型）。
  */
 export function renderIconPopoverHtml(activeIconId) {
-  const resolved = GROUP_ICON_MAP.has(activeIconId) ? activeIconId : 'layers'
+  const resolved = GROUP_ICON_MAP.has(activeIconId) ? activeIconId : ''
   return GROUP_ICONS.map(
     (ic) => `
       <button
@@ -165,9 +408,224 @@ export function renderIconPopoverHtml(activeIconId) {
         aria-label="${escapeHtml(ic.label)}"
         role="option"
         aria-selected="${ic.id === resolved ? 'true' : 'false'}"
-      >${ic.svg}</button>
+      >${ic.svg}<span class="preset-item-label">${escapeHtml(ic.label)}</span></button>
     `
   ).join('')
+}
+
+/**
+ * 1:1 渲染三合一分组图标选择浮层（预设图标 / AI 生成 / 本地上传）。
+ */
+export function renderIconPickerPopoverHtml(pickerState = {}) {
+  const tab = pickerState.tab === 'ai' || pickerState.tab === 'upload' ? pickerState.tab : 'preset'
+  const groupName = typeof pickerState.groupName === 'string' && pickerState.groupName.trim() ? pickerState.groupName.trim() : '未命名分组'
+  const groupCount = Number.isFinite(pickerState.groupCount) ? pickerState.groupCount : 0
+  const activeIconId = typeof pickerState.activeIconId === 'string' ? pickerState.activeIconId : ''
+  const aiStyle = AI_ICON_STYLES.some((s) => s.id === pickerState.aiStyle) ? pickerState.aiStyle : 'vector'
+  const aiPrompt = typeof pickerState.aiPrompt === 'string' ? pickerState.aiPrompt : ''
+  const aiStatus = pickerState.aiStatus === 'loading' || pickerState.aiStatus === 'ready' ? pickerState.aiStatus : 'idle'
+  const aiDataUrl = typeof pickerState.aiDataUrl === 'string' ? pickerState.aiDataUrl : ''
+  const aiEngineLabel = typeof pickerState.aiEngineLabel === 'string' ? pickerState.aiEngineLabel : ''
+  const aiError = typeof pickerState.aiError === 'string' ? pickerState.aiError : ''
+  const apiConfig = pickerState.apiConfig || {
+    mode: 'vector',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-image-1',
+    hasApiKey: false,
+    maskedApiKey: ''
+  }
+  const isApi = apiConfig.mode === 'api'
+  const apiConfigOpen = Boolean(pickerState.apiConfigOpen)
+  const apiBaseDraft = typeof pickerState.apiBaseDraft === 'string' ? pickerState.apiBaseDraft : (apiConfig.baseUrl || 'https://api.openai.com/v1')
+  const apiModelDraft = typeof pickerState.apiModelDraft === 'string' ? pickerState.apiModelDraft : (apiConfig.model || 'gpt-image-1')
+  const apiKeyDraft = typeof pickerState.apiKeyDraft === 'string' ? pickerState.apiKeyDraft : ''
+  const apiSaving = Boolean(pickerState.apiSaving)
+  const uploadDataUrl = typeof pickerState.uploadDataUrl === 'string' ? pickerState.uploadDataUrl : ''
+  const uploadError = typeof pickerState.uploadError === 'string' ? pickerState.uploadError : ''
+
+  let bodyHtml = ''
+
+  if (tab === 'preset') {
+    bodyHtml = `
+      <div class="pop-body">
+        <div class="preset-grid" role="listbox" aria-label="预设图标列表">
+          ${renderIconPopoverHtml(activeIconId)}
+        </div>
+      </div>
+    `
+  } else if (tab === 'ai') {
+    let stageHtml = ''
+    if (aiStatus === 'loading') {
+      stageHtml = `
+        <div class="ai-stage-card">
+          <div class="ai-loading-row">
+            <div class="skeleton-square"><span class="spin-ring"></span></div>
+            <div class="loading-text-col">
+              <div class="loading-title">${isApi ? '正在调用高清生图 API…' : '正在调用本机 AI 实时创作图标…'}</div>
+              <div class="loading-sub">${isApi ? `模型：${escapeHtml(apiConfig.model || 'gpt-image-1')} · 自动裁切圆角` : '调用本机 Codex / Gemini / Claude 创作 · 最多等待 45 秒'}</div>
+            </div>
+          </div>
+          <div class="ai-result-actions">
+            <button type="button" class="btn btn-sm btn-ghost" data-pop-ai-cancel="1">取消生成</button>
+          </div>
+        </div>
+      `
+    } else if (aiStatus === 'ready' && isCustomImageIcon(aiDataUrl)) {
+      stageHtml = `
+        <div class="ai-stage-card">
+          <div class="ai-result-row">
+            <div class="preview-64-wrap" title="64×64 高清预览"><img src="${escapeHtml(aiDataUrl)}" alt="AI 生成图标预览" /></div>
+            <div class="mini-context-col">
+              <span class="mini-context-label">分组行 26px 缩略效果</span>
+              <div class="mini-row-mock">
+                <div class="mini-row-left">
+                  <span class="mini-row-chevron" aria-hidden="true">${S1_ICONS.chevron}</span>
+                  <span class="mini-22-wrap"><img src="${escapeHtml(aiDataUrl)}" alt="缩略预览" /></span>
+                  <span class="mini-row-title">${escapeHtml(groupName)}</span>
+                  <span class="mini-row-num">${groupCount}</span>
+                </div>
+              </div>
+              ${aiEngineLabel ? `<span class="ai-engine-note" data-ai-engine-source="1">${escapeHtml(aiEngineLabel)}</span>` : ''}
+            </div>
+          </div>
+          <div class="ai-result-actions">
+            <button type="button" class="btn btn-ghost" data-pop-ai-regen="1">${S1_ICONS.refreshSm}<span>重新生成</span></button>
+            <button type="button" class="btn btn-primary" data-pop-ai-apply="1">使用此图标</button>
+          </div>
+        </div>
+      `
+    } else {
+      stageHtml = `
+        <div class="ai-stage-card">
+          ${aiError ? `<div class="ai-error-banner" role="alert">${S1_ICONS.alertCircle}<span>${escapeHtml(aiError)}</span></div>` : ''}
+          <div class="ai-idle-box">
+            <div class="ai-idle-desc">输入简短描述并选定风格，AI 将自动生成适配 26px 折叠行的清晰图标</div>
+            <button type="button" class="btn btn-primary" data-pop-ai-start="1" style="width:100%;">${S1_ICONS.aiSparkTab}<span>AI 生成图标</span></button>
+          </div>
+        </div>
+      `
+    }
+
+    const keyPlaceholder = apiConfig.hasApiKey
+      ? `已保存密钥（${apiConfig.maskedApiKey || '****'}），留空保持不变`
+      : '输入生图接口密钥（留空自动回退免配置模式）'
+
+    bodyHtml = `
+      <div class="pop-body">
+        <div>
+          <div class="ai-field-head">
+            <label class="ai-field-label" for="aiPromptInput">描述想要的图标</label>
+            <button type="button" class="inspire-btn" data-pop-inspire="1">填入「${escapeHtml(groupName)}」灵感</button>
+          </div>
+          <textarea
+            id="aiPromptInput"
+            class="ai-prompt-input"
+            data-pop-ai-prompt="1"
+            rows="2"
+            maxlength="240"
+            placeholder="例如：蓝白极简代码齿轮、温暖地球仪…"
+          >${escapeHtml(aiPrompt)}</textarea>
+        </div>
+
+        <div class="style-pills" role="group" aria-label="图标风格">
+          ${AI_ICON_STYLES.map(
+            (s) =>
+              `<button type="button" class="style-pill${aiStyle === s.id ? ' active' : ''}" data-pop-ai-style="${escapeHtml(s.id)}">${escapeHtml(s.label)}</button>`
+          ).join('')}
+        </div>
+
+        ${stageHtml}
+      </div>
+
+      <div class="engine-footer">
+        <div class="engine-status-row">
+          <span class="engine-indicator">
+            <span class="engine-dot${isApi ? ' api' : ''}"></span>
+            <span>${isApi ? '当前：API 彩图模式（高清生图）' : '当前：本机 AI 矢量模式（免配置）'}</span>
+          </span>
+          <button type="button" class="engine-config-link" data-pop-toggle-api="1">
+            <span>${apiConfigOpen ? '收起配置' : isApi ? '修改 API' : '配置生图 API'}</span>
+            ${apiConfigOpen ? S1_ICONS.chevronUpSm : S1_ICONS.arrowUpRight}
+          </button>
+        </div>
+
+        <div class="api-config-panel${apiConfigOpen ? '' : ' hidden'}">
+          <div class="api-row">
+            <label class="api-label" for="apiBaseInput">API Base URL</label>
+            <input type="text" id="apiBaseInput" class="api-input" data-pop-api-base="1" value="${escapeHtml(apiBaseDraft)}" placeholder="https://api.openai.com/v1" autocomplete="off" />
+          </div>
+          <div class="api-row">
+            <label class="api-label" for="apiKeyInput">API Key</label>
+            <input type="password" id="apiKeyInput" class="api-input" data-pop-api-key="1" value="${escapeHtml(apiKeyDraft)}" placeholder="${escapeHtml(keyPlaceholder)}" autocomplete="new-password" />
+          </div>
+          <div class="api-row">
+            <label class="api-label" for="apiModelInput">模型名</label>
+            <input type="text" id="apiModelInput" class="api-input" data-pop-api-model="1" value="${escapeHtml(apiModelDraft)}" placeholder="例如 gpt-image-1 / imagen-3" autocomplete="off" />
+          </div>
+          <div class="api-actions">
+            <button type="button" class="btn btn-sm btn-ghost" data-pop-use-vector="1"${apiSaving ? ' disabled' : ''}>切回免配置矢量</button>
+            <button type="button" class="btn btn-sm btn-primary" data-pop-save-api="1"${apiSaving ? ' disabled' : ''}>${apiSaving ? '保存中…' : '保存并启用彩图'}</button>
+          </div>
+        </div>
+      </div>
+    `
+  } else {
+    if (isCustomImageIcon(uploadDataUrl)) {
+      bodyHtml = `
+        <div class="pop-body">
+          <div class="ai-stage-card">
+            <div class="ai-result-row">
+              <div class="preview-64-wrap"><img src="${escapeHtml(uploadDataUrl)}" alt="上传图标预览" /></div>
+              <div class="mini-context-col">
+                <span class="mini-context-label">分组行 26px 缩略效果（已居中裁剪）</span>
+                <div class="mini-row-mock">
+                  <div class="mini-row-left">
+                    <span class="mini-row-chevron" aria-hidden="true">${S1_ICONS.chevron}</span>
+                    <span class="mini-22-wrap"><img src="${escapeHtml(uploadDataUrl)}" alt="缩略预览" /></span>
+                    <span class="mini-row-title">${escapeHtml(groupName)}</span>
+                    <span class="mini-row-num">${groupCount}</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="ai-result-actions">
+              <button type="button" class="btn btn-ghost" data-pop-upload-replace="1">替换图片</button>
+              <button type="button" class="btn btn-primary" data-pop-upload-apply="1">使用此图标</button>
+            </div>
+          </div>
+        </div>
+      `
+    } else {
+      bodyHtml = `
+        <div class="pop-body">
+          ${uploadError ? `<div class="ai-error-banner" role="alert">${S1_ICONS.alertCircle}<span>${escapeHtml(uploadError)}</span></div>` : ''}
+          <div class="upload-dropzone" data-pop-upload-dropzone="1" role="button" tabindex="0" aria-label="点击选择或拖拽图片到此上传">
+            <span class="upload-icon-circle" aria-hidden="true">${S1_ICONS.uploadLarge}</span>
+            <div class="upload-title">点击选择或拖拽图片到此上传</div>
+            <div class="upload-sub">支持 PNG / JPG / WebP / SVG · 自动居中裁剪缩放为圆角图标</div>
+          </div>
+        </div>
+      `
+    }
+  }
+
+  return `
+    <div class="pop-tabs-bar">
+      <div class="pop-seg-tabs" role="tablist" aria-label="图标来源切换">
+        <button type="button" class="pop-tab-btn${tab === 'preset' ? ' active' : ''}" data-pop-tab="preset" role="tab" aria-selected="${tab === 'preset' ? 'true' : 'false'}">
+          ${S1_ICONS.gridTab}<span>预设图标</span>
+        </button>
+        <button type="button" class="pop-tab-btn${tab === 'ai' ? ' active' : ''}" data-pop-tab="ai" role="tab" aria-selected="${tab === 'ai' ? 'true' : 'false'}">
+          ${S1_ICONS.aiSparkTab}<span>AI 生成</span>
+        </button>
+        <button type="button" class="pop-tab-btn${tab === 'upload' ? ' active' : ''}" data-pop-tab="upload" role="tab" aria-selected="${tab === 'upload' ? 'true' : 'false'}">
+          ${S1_ICONS.uploadTab}<span>本地上传</span>
+        </button>
+      </div>
+      <button type="button" class="pop-close-x" data-pop-close="1" title="收起浮层" aria-label="收起图标浮层">${S1_ICONS.closeX}</button>
+    </div>
+    <div class="pop-content-wrap">${bodyHtml}</div>
+  `
 }
 
 export function isGroupMemberProxySessionId(sessionId) {
@@ -993,7 +1451,8 @@ export function renderSectionsHtml(sections, state) {
     out += `<span class="group-head-left s1-head-left">`
     out += `<span class="drag-handle" draggable="true" data-drag-group="${escapeHtml(section.id)}" title="拖动调整排序" aria-label="拖动调整排序">${S1_ICONS.drag}</span>`
     out += `<span class="chevron chevron-icon">${S1_ICONS.chevron}</span>`
-    out += `<span class="group-glyph s1-glyph">${renderGroupGlyphInnerHtml(section)}</span>`
+    const isArtIcon = isCustomImageIcon(section.icon)
+    out += `<span class="group-glyph s1-glyph${isArtIcon ? ' is-art' : ''}">${renderGroupGlyphInnerHtml(section)}</span>`
     out += `<span class="group-name s1-group-name">${escapeHtml(section.name)}</span>`
     out += `<span class="group-count s1-count">${section.bots.length}</span>`
     out += `</span>`
@@ -1172,7 +1631,8 @@ export function renderManagerHtml(
   const {
     createError = '',
     createInputValue = '',
-    readonlyExpanded = false
+    readonlyExpanded = false,
+    iconPopoverGroupId = null
   } = options || {}
 
   const dbGroups = (snapshot?.nativeGroups || snapshot?.groups || snapshot?.teams || []).filter((g) => g.source === 'db')
@@ -1219,8 +1679,9 @@ export function renderManagerHtml(
         const mKey = getBotMemberKey(bot)
         return (group.botIds || []).includes(mKey) || (group.botIds || []).includes(bot.id)
       }).length
+      const isArtNav = isCustomImageIcon(group.icon)
       html += `<button type="button" class="group-nav-item manager-nav-item ${active}" data-mgr-select="${escapeHtml(group.id)}">`
-      html += `<span class="nav-left manager-nav-left"><span class="nav-glyph manager-nav-icon">${renderGroupGlyphInnerHtml(group)}</span><span class="nav-name manager-nav-name">${escapeHtml(group.name || '未命名分组')}</span></span>`
+      html += `<span class="nav-left manager-nav-left"><span class="nav-glyph manager-nav-icon${isArtNav ? ' is-art' : ''}">${renderGroupGlyphInnerHtml(group)}</span><span class="nav-name manager-nav-name">${escapeHtml(group.name || '未命名分组')}</span></span>`
       html += `<span class="nav-count manager-nav-count">${count}</span>`
       html += `</button>`
     }
@@ -1266,9 +1727,11 @@ export function renderManagerHtml(
     html += `<div class="manager-editor" data-mgr-group="${escapeHtml(activeGroup.id)}">`
 
     // 顶部编辑行：线性 SVG 图标选择器按钮 + 组名输入框 + 轻量删除
+    const isArtActive = isCustomImageIcon(activeGroup.icon)
+    const isPopOpen = iconPopoverGroupId === activeGroup.id
     html += '<div class="detail-top-row manager-editor-top">'
-    html += `<button type="button" class="icon-picker-trigger" data-mgr-icon-trigger="${escapeHtml(activeGroup.id)}" data-current-icon="${escapeHtml(resolvedIconId)}" title="更换分组图标" aria-label="更换分组图标" aria-haspopup="listbox">`
-    html += `<span class="icon-picker-glyph">${renderGroupGlyphInnerHtml(activeGroup)}</span>`
+    html += `<button type="button" class="icon-picker-trigger${isPopOpen ? ' open' : ''}" data-mgr-icon-trigger="${escapeHtml(activeGroup.id)}" data-current-icon="${escapeHtml(resolvedIconId)}" title="点击打开三合一分组图标选择器" aria-label="更换分组图标" aria-haspopup="dialog" aria-expanded="${isPopOpen ? 'true' : 'false'}">`
+    html += `<span class="icon-picker-glyph${isArtActive ? ' is-art' : ''}">${renderGroupGlyphInnerHtml(activeGroup)}</span>`
     html += `<span class="icon-picker-caret" aria-hidden="true">${S1_ICONS.chevronDown}</span>`
     html += `</button>`
     html += `<input type="text" class="group-name-input manager-name-input" data-mgr-name="${escapeHtml(activeGroup.id)}" value="${escapeHtml(activeGroup.name)}" placeholder="输入分组名称" maxlength="24" aria-label="当前分组名称" />`

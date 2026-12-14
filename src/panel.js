@@ -1,6 +1,7 @@
 // Browser frame controller for Bot Command Center HTML panel.
 import {
   botOpenError,
+  buildGroupInspirationPrompt,
   buildListChatsPayload,
   buildOpenChatPayload,
   buildOpenGroupChatPayload,
@@ -13,19 +14,22 @@ import {
   getVisibleSections,
   isChatChildOpen,
   isChatParentOpen,
+  isCustomImageIcon,
   PAGE_SIZE_OPTIONS,
   paginateList,
   renderChatsDrawerHtml,
   renderGroupFilterOptionsHtml,
   renderGroupGlyphInnerHtml,
   renderHostOptionsHtml,
-  renderIconPopoverHtml,
+  renderIconPickerPopoverHtml,
   renderManagerHtml,
   renderSectionsHtml,
   renderStatusPillsHtml,
   reorderGroupIds,
   resolveBotAvatarUrl,
-  resolveGroupIconId
+  resolveGroupIconId,
+  resolveGroupIconValue,
+  sanitizeUploadedSvgText
 } from './panel-core.js'
 
 const STORAGE_VIEW_KEY = 'ui.viewMode'
@@ -60,6 +64,7 @@ const elSaveGroupsBtn = document.getElementById('saveGroupsBtn')
 const elCancelManagerBtn = document.getElementById('cancelManagerBtn')
 const elCloseManagerBtn = document.getElementById('closeManagerBtn')
 const elIconPopover = document.getElementById('iconPopover')
+const elIconUploadInput = document.getElementById('iconUploadInput')
 const elManagerPillToast = document.getElementById('managerPillToast')
 const elManagerPillToastText = document.getElementById('managerPillToastText')
 const elToast = document.getElementById('toast')
@@ -72,6 +77,40 @@ let draggingGroupId = null
 let iconPopoverGroupId = null
 let savedDraftBaseline = []
 const openingTargets = new Set()
+
+const MAX_UPLOAD_RAW_BYTES = 8 * 1024 * 1024
+const MAX_CUSTOM_ICON_BYTES = 32 * 1024
+const MAX_CUSTOM_ICON_DATA_URL_CHARS = 48 * 1024
+const ICON_GEN_RPC_TIMEOUT_MS = 60_000
+
+// 三合一分组图标选择浮层状态（预设图标 / AI 生成 / 本地上传）
+const iconPicker = {
+  tab: 'preset', // preset | ai | upload
+  aiStyle: 'vector', // vector | cartoon | 3d | pixel
+  aiPrompt: '',
+  aiStatus: 'idle', // idle | loading | ready
+  aiDataUrl: '',
+  aiEngineLabel: '',
+  aiError: '',
+  aiSeed: 0,
+  aiReqSeq: 0,
+  aiAbortController: null,
+  apiConfigLoaded: false,
+  apiConfigOpen: false,
+  apiSaving: false,
+  apiConfig: {
+    mode: 'vector',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-image-1',
+    hasApiKey: false,
+    maskedApiKey: ''
+  },
+  apiBaseDraft: 'https://api.openai.com/v1',
+  apiModelDraft: 'gpt-image-1',
+  apiKeyDraft: '',
+  uploadDataUrl: '',
+  uploadError: ''
+}
 
 // 头像按需分块加载状态：LRU 缓存 + 4 路并发队列 + 同键合并 + 失败版本记忆
 const avatarLruOrder = []
@@ -412,33 +451,434 @@ function renderChatsDrawer() {
   }
 }
 
-// 图标选择浮层控制
+// 三合一图标选择浮层控制与三处实时联动
+function getDraftGroupMemberCount(group) {
+  if (!group) return 0
+  const allBots = getAllBotsFromSnapshot(state.snapshot)
+  return allBots.filter((bot) => {
+    const mKey = getBotMemberKey(bot)
+    return (group.botIds || []).includes(mKey) || (group.botIds || []).includes(bot.id)
+  }).length
+}
+
+function updateIconTriggerOpenVisual() {
+  if (!elManagerList) return
+  for (const btn of elManagerList.querySelectorAll('[data-mgr-icon-trigger]')) {
+    const gid = btn.getAttribute('data-mgr-icon-trigger')
+    const isOpen = Boolean(iconPopoverGroupId && gid === iconPopoverGroupId && !elIconPopover?.classList.contains('hidden'))
+    btn.classList.toggle('open', isOpen)
+    btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false')
+  }
+}
+
+function positionIconPopover(anchorEl = null) {
+  if (!elIconPopover || !iconPopoverGroupId || elIconPopover.classList.contains('hidden')) return
+  const trigger =
+    (anchorEl && anchorEl.isConnected ? anchorEl : null) ||
+    elManagerList?.querySelector(`[data-mgr-icon-trigger="${CSS.escape(iconPopoverGroupId)}"]`)
+  const vw = window.innerWidth || 420
+  const vh = window.innerHeight || 680
+  const popW = Math.min(368, vw - 16)
+  elIconPopover.style.width = `${popW}px`
+
+  if (!trigger) {
+    elIconPopover.style.left = `${Math.max(8, Math.round((vw - popW) / 2))}px`
+    elIconPopover.style.top = '16px'
+    return
+  }
+
+  const rect = trigger.getBoundingClientRect()
+  const measuredH = elIconPopover.offsetHeight || 360
+  const maxPopH = Math.max(200, vh - 20)
+  const popH = Math.min(measuredH, maxPopH)
+  const left = Math.max(8, Math.min(vw - popW - 8, Math.round(rect.left)))
+  const spaceBelow = vh - rect.bottom - 12
+  const spaceAbove = rect.top - 12
+  let top
+  if (spaceBelow >= popH || spaceBelow >= spaceAbove) {
+    top = Math.min(Math.round(rect.bottom + 8), Math.max(10, vh - popH - 10))
+  } else {
+    top = Math.max(10, Math.round(rect.top - popH - 8))
+  }
+  elIconPopover.style.left = `${left}px`
+  elIconPopover.style.top = `${top}px`
+}
+
+function renderIconPopoverContent() {
+  if (!elIconPopover || !iconPopoverGroupId) return
+  const group = state.draftGroups.find((g) => g.id === iconPopoverGroupId)
+  if (!group) {
+    closeIconPopover()
+    return
+  }
+  const activeIconId = resolveGroupIconId(group)
+  elIconPopover.innerHTML = renderIconPickerPopoverHtml({
+    tab: iconPicker.tab,
+    groupName: group.name || '未命名分组',
+    groupCount: getDraftGroupMemberCount(group),
+    activeIconId,
+    aiStyle: iconPicker.aiStyle,
+    aiPrompt: iconPicker.aiPrompt,
+    aiStatus: iconPicker.aiStatus,
+    aiDataUrl: iconPicker.aiDataUrl,
+    aiEngineLabel: iconPicker.aiEngineLabel,
+    aiError: iconPicker.aiError,
+    apiConfig: iconPicker.apiConfig,
+    apiConfigOpen: iconPicker.apiConfigOpen,
+    apiBaseDraft: iconPicker.apiBaseDraft,
+    apiModelDraft: iconPicker.apiModelDraft,
+    apiKeyDraft: iconPicker.apiKeyDraft,
+    apiSaving: iconPicker.apiSaving,
+    uploadDataUrl: iconPicker.uploadDataUrl,
+    uploadError: iconPicker.uploadError
+  })
+  positionIconPopover()
+}
+
+function abortActiveAiGeneration() {
+  if (iconPicker.aiAbortController) {
+    try {
+      iconPicker.aiAbortController.abort()
+    } catch {
+      // 忽略中止异常
+    }
+    iconPicker.aiAbortController = null
+  }
+}
+
 function closeIconPopover() {
+  iconPicker.aiReqSeq += 1
+  abortActiveAiGeneration()
+  if (iconPicker.aiStatus === 'loading') {
+    iconPicker.aiStatus = iconPicker.aiDataUrl ? 'ready' : 'idle'
+  }
   iconPopoverGroupId = null
   elIconPopover?.classList.add('hidden')
+  updateIconTriggerOpenVisual()
+}
+
+async function loadIconApiConfig() {
+  if (typeof orca === 'undefined' || !orca?.plugin) return
+  try {
+    const res = await orca.plugin.request('bots.getIconApiConfig', undefined)
+    if (res?.ok && res.config) {
+      iconPicker.apiConfig = { ...res.config }
+      iconPicker.apiBaseDraft = res.config.baseUrl || 'https://api.openai.com/v1'
+      iconPicker.apiModelDraft = res.config.model || 'gpt-image-1'
+      iconPicker.apiKeyDraft = ''
+      iconPicker.apiConfigLoaded = true
+      if (iconPopoverGroupId && iconPicker.tab === 'ai') {
+        renderIconPopoverContent()
+      }
+    }
+  } catch {
+    // 静默回退免配置本机矢量模式
+  }
 }
 
 function openIconPopover(anchorEl, groupId) {
   if (!elIconPopover || !anchorEl) return
   const group = state.draftGroups.find((g) => g.id === groupId)
   if (!group) return
+  const switchedGroup = iconPopoverGroupId !== groupId
   iconPopoverGroupId = groupId
-  const currentIcon = resolveGroupIconId(group)
-  elIconPopover.innerHTML = renderIconPopoverHtml(currentIcon)
+  if (switchedGroup || !iconPicker.aiPrompt.trim()) {
+    iconPicker.aiPrompt = buildGroupInspirationPrompt(group.name)
+    iconPicker.aiStatus = 'idle'
+    iconPicker.aiDataUrl = ''
+    iconPicker.aiEngineLabel = ''
+    iconPicker.aiError = ''
+    iconPicker.uploadDataUrl = ''
+    iconPicker.uploadError = ''
+    iconPicker.apiConfigOpen = false
+  }
   elIconPopover.classList.remove('hidden')
+  renderIconPopoverContent()
+  positionIconPopover(anchorEl)
+  updateIconTriggerOpenVisual()
+  // 严格遵循不自动聚焦浮层内任何控件
+  if (document.activeElement && document.activeElement !== document.body && typeof document.activeElement.blur === 'function') {
+    document.activeElement.blur()
+  }
+  if (!iconPicker.apiConfigLoaded) {
+    void loadIconApiConfig()
+  }
+}
 
-  const rect = anchorEl.getBoundingClientRect()
-  const popW = elIconPopover.offsetWidth || 168
-  const popH = elIconPopover.offsetHeight || 132
-  const vw = window.innerWidth || 420
-  const vh = window.innerHeight || 680
-  const left = Math.max(10, Math.min(vw - popW - 10, Math.round(rect.left)))
-  const spaceBelow = vh - rect.bottom - 10
-  const top = spaceBelow >= popH
-    ? Math.round(rect.bottom + 6)
-    : Math.max(10, Math.round(rect.top - popH - 6))
-  elIconPopover.style.left = `${left}px`
-  elIconPopover.style.top = `${top}px`
+/**
+ * 实时同步三处图标预览：
+ * 1. 主面板一级折叠行（26px 图标槽）
+ * 2. 弹窗左侧分组列表（24px 图标槽）
+ * 3. 弹窗右侧图标选择按钮（24px 图标槽）
+ */
+function syncGroupIconLivePreview(group) {
+  if (!group) return
+  const innerHtml = renderGroupGlyphInnerHtml(group)
+  const isArt = isCustomImageIcon(group.icon)
+  const escapedId = CSS.escape(group.id)
+
+  // 1. 弹窗左侧分组列表
+  const navIcon = elManagerList?.querySelector(`[data-mgr-select="${escapedId}"] .manager-nav-icon`)
+  if (navIcon) {
+    navIcon.classList.toggle('is-art', isArt)
+    navIcon.innerHTML = innerHtml
+  }
+
+  // 2. 弹窗右侧图标触发按钮
+  const triggerBtn = elManagerList?.querySelector(`[data-mgr-icon-trigger="${escapedId}"]`)
+  if (triggerBtn) {
+    triggerBtn.setAttribute('data-current-icon', resolveGroupIconId(group))
+    const glyph = triggerBtn.querySelector('.icon-picker-glyph')
+    if (glyph) {
+      glyph.classList.toggle('is-art', isArt)
+      glyph.innerHTML = innerHtml
+    }
+  }
+
+  // 3. 主面板一级折叠行即时联动预览
+  const mainGlyph = elPanelScroll?.querySelector(`.group-block[data-group="${escapedId}"] .group-glyph`)
+  if (mainGlyph) {
+    mainGlyph.classList.toggle('is-art', isArt)
+    mainGlyph.innerHTML = innerHtml
+  }
+}
+
+function applyIconToActivePopoverGroup(iconValue, toastMessage) {
+  if (!iconPopoverGroupId || !iconValue) return
+  const group = state.draftGroups.find((g) => g.id === iconPopoverGroupId)
+  if (!group) return
+  group.icon = iconValue
+  recomputeManagerDirty()
+  state.managerConfirmClose = false
+  syncGroupIconLivePreview(group)
+  updateManagerFooterMeta()
+  if (iconPicker.tab === 'preset') {
+    renderIconPopoverContent()
+  }
+  if (toastMessage) {
+    showManagerPillToast(toastMessage)
+  }
+}
+
+/**
+ * 前端 Canvas 自动居中裁剪缩放位图至 128×128，确保压缩后 ≤ 32KB。
+ */
+async function compressBitmapDataUrlTo128(sourceUrl) {
+  return new Promise((resolve, reject) => {
+    const img = new Image()
+    img.onload = () => {
+      try {
+        const size = 128
+        const canvas = document.createElement('canvas')
+        canvas.width = size
+        canvas.height = size
+        const ctx = canvas.getContext('2d')
+        if (!ctx) {
+          reject(new Error('当前环境无法创建图像裁剪画布'))
+          return
+        }
+        const sw = img.naturalWidth || img.width || size
+        const sh = img.naturalHeight || img.height || size
+        const crop = Math.min(sw, sh)
+        const sx = Math.max(0, Math.round((sw - crop) / 2))
+        const sy = Math.max(0, Math.round((sh - crop) / 2))
+        ctx.clearRect(0, 0, size, size)
+        ctx.imageSmoothingEnabled = true
+        ctx.imageSmoothingQuality = 'high'
+        ctx.drawImage(img, sx, sy, crop, crop, 0, 0, size, size)
+
+        const candidates = []
+        for (const q of [0.86, 0.72, 0.56, 0.42]) {
+          const webp = canvas.toDataURL('image/webp', q)
+          if (webp.startsWith('data:image/webp;base64,')) {
+            candidates.push(webp)
+          }
+        }
+        const png = canvas.toDataURL('image/png')
+        if (png.startsWith('data:image/png;base64,')) {
+          candidates.push(png)
+        }
+        const jpeg = canvas.toDataURL('image/jpeg', 0.82)
+        if (jpeg.startsWith('data:image/jpeg;base64,')) {
+          candidates.push(jpeg)
+        }
+
+        const withinBudget = candidates.find((u) => u.length <= MAX_CUSTOM_ICON_DATA_URL_CHARS)
+        if (withinBudget) {
+          resolve(withinBudget)
+          return
+        }
+        // 极端高熵图片二次缩至 96×96 兜底保证 ≤ 32KB
+        const fallbackCanvas = document.createElement('canvas')
+        fallbackCanvas.width = 96
+        fallbackCanvas.height = 96
+        const fctx = fallbackCanvas.getContext('2d')
+        if (fctx) {
+          fctx.drawImage(canvas, 0, 0, 96, 96)
+          const smallWebp = fallbackCanvas.toDataURL('image/webp', 0.65)
+          if (smallWebp.startsWith('data:image/webp;base64,') && smallWebp.length <= MAX_CUSTOM_ICON_DATA_URL_CHARS) {
+            resolve(smallWebp)
+            return
+          }
+          const smallJpeg = fallbackCanvas.toDataURL('image/jpeg', 0.72)
+          if (smallJpeg.length <= MAX_CUSTOM_ICON_DATA_URL_CHARS) {
+            resolve(smallJpeg)
+            return
+          }
+        }
+        reject(new Error('图片压缩后仍超过 32KB 上限，请换用更简洁的图片'))
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error('图片裁剪压缩失败'))
+      }
+    }
+    img.onerror = () => reject(new Error('无法解析所选图片，请确认文件格式未损坏'))
+    img.src = sourceUrl
+  })
+}
+
+async function handleUploadedIconFile(file) {
+  if (!file) return
+  const mime = (file.type || '').toLowerCase()
+  const nameLower = (file.name || '').toLowerCase()
+  const isSvg = mime === 'image/svg+xml' || nameLower.endsWith('.svg')
+  const isBitmap = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp'].includes(mime) ||
+    /\.(png|jpe?g|webp)$/i.test(nameLower)
+
+  if (!isSvg && !isBitmap) {
+    iconPicker.uploadError = '仅支持 PNG / JPG / WebP / SVG 格式图片'
+    renderIconPopoverContent()
+    return
+  }
+  if (file.size > MAX_UPLOAD_RAW_BYTES) {
+    iconPicker.uploadError = '所选文件过大，请选择 8MB 以内的图片'
+    renderIconPopoverContent()
+    return
+  }
+
+  iconPicker.uploadError = ''
+  try {
+    if (isSvg) {
+      const svgText = await file.text()
+      const safeSvgUrl = sanitizeUploadedSvgText(svgText)
+      if (!safeSvgUrl) {
+        iconPicker.uploadError = 'SVG 内容为空、体积超 32KB 或不包含可渲染图形，请更换文件'
+        renderIconPopoverContent()
+        return
+      }
+      iconPicker.uploadDataUrl = safeSvgUrl
+      renderIconPopoverContent()
+      return
+    }
+
+    const rawDataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve(String(reader.result || ''))
+      reader.onerror = () => reject(new Error('读取本地图片失败'))
+      reader.readAsDataURL(file)
+    })
+    const compressed = await compressBitmapDataUrlTo128(rawDataUrl)
+    iconPicker.uploadDataUrl = compressed
+    renderIconPopoverContent()
+  } catch (err) {
+    iconPicker.uploadError = err?.message || '处理上传图片失败，请更换文件重试'
+    renderIconPopoverContent()
+  }
+}
+
+async function triggerAiIconGeneration(incrementSeed = false) {
+  if (!iconPopoverGroupId || typeof orca === 'undefined' || !orca?.plugin) return
+  const group = state.draftGroups.find((g) => g.id === iconPopoverGroupId)
+  if (!group) return
+  if (incrementSeed) iconPicker.aiSeed += 1
+  abortActiveAiGeneration()
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+  iconPicker.aiAbortController = controller
+  const reqSeq = ++iconPicker.aiReqSeq
+  iconPicker.aiStatus = 'loading'
+  iconPicker.aiError = ''
+  renderIconPopoverContent()
+
+  try {
+    const res = await orca.plugin.request(
+      'bots.generateGroupIcon',
+      {
+        prompt: (iconPicker.aiPrompt || '').trim() || buildGroupInspirationPrompt(group.name),
+        groupName: group.name || '',
+        style: iconPicker.aiStyle,
+        seed: iconPicker.aiSeed
+      },
+      controller
+        ? { timeoutMs: ICON_GEN_RPC_TIMEOUT_MS, signal: controller.signal }
+        : { timeoutMs: ICON_GEN_RPC_TIMEOUT_MS }
+    )
+    if (reqSeq !== iconPicker.aiReqSeq) return
+    iconPicker.aiAbortController = null
+    if (!res?.ok || !res.dataUrl) {
+      iconPicker.aiStatus = 'idle'
+      iconPicker.aiError = res?.message || 'AI 图标生成失败，请稍后重试'
+      renderIconPopoverContent()
+      return
+    }
+    let finalDataUrl = res.dataUrl
+    // API 彩图模式返回的大图自动经 Canvas 居中裁剪缩放至 128×128 ≤ 32KB
+    if (!finalDataUrl.startsWith('data:image/svg+xml;base64,')) {
+      finalDataUrl = await compressBitmapDataUrlTo128(finalDataUrl)
+      if (reqSeq !== iconPicker.aiReqSeq) return
+    }
+    if (!isCustomImageIcon(finalDataUrl)) {
+      iconPicker.aiStatus = 'idle'
+      iconPicker.aiError = '生成的图标未通过安全校验或体积超限，请重新生成'
+      renderIconPopoverContent()
+      return
+    }
+    iconPicker.aiDataUrl = finalDataUrl
+    iconPicker.aiEngineLabel = res.engineLabel || (res.mode === 'api' ? '由生图 API 实时生成' : '由本机 AI 实时创作')
+    iconPicker.aiStatus = 'ready'
+    iconPicker.aiError = ''
+    renderIconPopoverContent()
+  } catch (err) {
+    if (reqSeq !== iconPicker.aiReqSeq) return
+    iconPicker.aiAbortController = null
+    iconPicker.aiStatus = 'idle'
+    iconPicker.aiError = `AI 图标生成失败：${err?.message || '请稍后重试'}`
+    renderIconPopoverContent()
+  }
+}
+
+async function saveIconApiSettings(mode) {
+  if (typeof orca === 'undefined' || !orca?.plugin || iconPicker.apiSaving) return
+  iconPicker.apiSaving = true
+  renderIconPopoverContent()
+  try {
+    const payload =
+      mode === 'vector'
+        ? { mode: 'vector' }
+        : {
+            mode: 'api',
+            baseUrl: (iconPicker.apiBaseDraft || '').trim(),
+            apiKey: (iconPicker.apiKeyDraft || '').trim(),
+            model: (iconPicker.apiModelDraft || '').trim()
+          }
+    const res = await orca.plugin.request('bots.saveIconApiConfig', payload)
+    if (res?.config) {
+      iconPicker.apiConfig = { ...res.config }
+      iconPicker.apiBaseDraft = res.config.baseUrl || 'https://api.openai.com/v1'
+      iconPicker.apiModelDraft = res.config.model || 'gpt-image-1'
+      iconPicker.apiKeyDraft = ''
+      iconPicker.apiConfigLoaded = true
+    }
+    if (res?.ok) {
+      iconPicker.apiConfigOpen = false
+      showManagerPillToast(res.message || (res.config?.mode === 'api' ? '已启用 API 彩图模式' : '已切回本机 AI 矢量模式'))
+    } else {
+      showManagerPillToast(res?.message || '保存 API 配置失败', true)
+    }
+  } catch (err) {
+    showManagerPillToast(`保存 API 配置失败：${err?.message || String(err)}`, true)
+  } finally {
+    iconPicker.apiSaving = false
+    renderIconPopoverContent()
+  }
 }
 
 function cloneDraftGroups(list) {
@@ -517,7 +957,8 @@ function renderManagerModal() {
       {
         createError: state.managerCreateError,
         createInputValue: state.managerCreateName,
-        readonlyExpanded: state.managerReadonlyExpanded
+        readonlyExpanded: state.managerReadonlyExpanded,
+        iconPopoverGroupId
       }
     )
     updateManagerFooterMeta()
@@ -540,7 +981,7 @@ function syncSnapshotIntoState(snapshot) {
   if (!state.managerOpen) {
     const normalized = (snapshot.customGroups || []).map((g) => ({
       ...g,
-      icon: resolveGroupIconId(g),
+      icon: resolveGroupIconValue(g),
       botIds: [...(g.botIds || [])]
     }))
     state.draftGroups = cloneDraftGroups(normalized)
@@ -684,7 +1125,7 @@ function openManager() {
   state.managerReadonlyExpanded = false
   const initialGroups = (state.snapshot?.customGroups || []).map((g) => ({
     ...g,
-    icon: resolveGroupIconId(g),
+    icon: resolveGroupIconValue(g),
     botIds: [...(g.botIds || [])]
   }))
   state.draftGroups = cloneDraftGroups(initialGroups)
@@ -710,6 +1151,8 @@ function forceCloseManager() {
   hideManagerPillToast()
   elManagerBtn?.classList.remove('active')
   renderManagerModal()
+  // 放弃修改关闭时恢复主面板真实已保存的分组图标
+  renderMainContent()
 }
 
 function requestCloseManager() {
@@ -738,7 +1181,7 @@ async function saveDraftGroups() {
       .map((g) => ({
         id: g.id,
         name: (g.name || '').trim(),
-        icon: resolveGroupIconId(g),
+        icon: resolveGroupIconValue(g),
         botIds: [...(g.botIds || [])]
       }))
       .filter((g) => g.name.length > 0)
@@ -803,24 +1246,175 @@ elManagerFooterMeta?.addEventListener('click', (e) => {
     }
     closeIconPopover()
     renderManagerModal()
+    renderMainContent()
     scheduleMissingAvatarLoads(state.snapshot)
     showManagerPillToast('已还原到上次保存状态')
   }
 })
 
 elIconPopover?.addEventListener('click', (e) => {
-  const opt = e.target.closest('[data-pick-icon]')
-  if (!opt || !iconPopoverGroupId) return
-  const picked = opt.getAttribute('data-pick-icon')
-  const group = state.draftGroups.find((g) => g.id === iconPopoverGroupId)
-  if (group && picked) {
-    group.icon = picked
-    recomputeManagerDirty()
-    state.managerConfirmClose = false
+  e.stopPropagation()
+
+  if (e.target.closest('[data-pop-close]')) {
     closeIconPopover()
-    renderManagerModal()
-    scheduleMissingAvatarLoads(state.snapshot)
+    return
   }
+
+  const tabBtn = e.target.closest('[data-pop-tab]')
+  if (tabBtn) {
+    const nextTab = tabBtn.getAttribute('data-pop-tab')
+    if (nextTab === 'preset' || nextTab === 'ai' || nextTab === 'upload') {
+      if (iconPicker.aiStatus === 'loading') {
+        iconPicker.aiReqSeq += 1
+        abortActiveAiGeneration()
+        iconPicker.aiStatus = iconPicker.aiDataUrl ? 'ready' : 'idle'
+      }
+      iconPicker.tab = nextTab
+      renderIconPopoverContent()
+      if (nextTab === 'ai' && !iconPicker.apiConfigLoaded) {
+        void loadIconApiConfig()
+      }
+    }
+    return
+  }
+
+  const opt = e.target.closest('[data-pick-icon]')
+  if (opt && iconPopoverGroupId) {
+    const picked = opt.getAttribute('data-pick-icon')
+    const group = state.draftGroups.find((g) => g.id === iconPopoverGroupId)
+    if (group && picked) {
+      applyIconToActivePopoverGroup(picked, `已为「${group.name || '未命名分组'}」切换预设图标`)
+    }
+    return
+  }
+
+  const styleBtn = e.target.closest('[data-pop-ai-style]')
+  if (styleBtn) {
+    const nextStyle = styleBtn.getAttribute('data-pop-ai-style')
+    if (nextStyle) {
+      iconPicker.aiStyle = nextStyle
+      renderIconPopoverContent()
+    }
+    return
+  }
+
+  if (e.target.closest('[data-pop-inspire]')) {
+    const group = state.draftGroups.find((g) => g.id === iconPopoverGroupId)
+    iconPicker.aiPrompt = buildGroupInspirationPrompt(group?.name || '')
+    iconPicker.aiError = ''
+    renderIconPopoverContent()
+    return
+  }
+
+  if (e.target.closest('[data-pop-ai-start]')) {
+    void triggerAiIconGeneration(false)
+    return
+  }
+
+  if (e.target.closest('[data-pop-ai-regen]')) {
+    void triggerAiIconGeneration(true)
+    return
+  }
+
+  if (e.target.closest('[data-pop-ai-cancel]')) {
+    iconPicker.aiReqSeq += 1
+    abortActiveAiGeneration()
+    iconPicker.aiStatus = iconPicker.aiDataUrl ? 'ready' : 'idle'
+    renderIconPopoverContent()
+    return
+  }
+
+  if (e.target.closest('[data-pop-ai-apply]') && isCustomImageIcon(iconPicker.aiDataUrl)) {
+    const group = state.draftGroups.find((g) => g.id === iconPopoverGroupId)
+    applyIconToActivePopoverGroup(
+      iconPicker.aiDataUrl,
+      `已将 AI 图标应用到「${group?.name || '未命名分组'}」，主面板已同步预览`
+    )
+    closeIconPopover()
+    return
+  }
+
+  if (e.target.closest('[data-pop-toggle-api]')) {
+    iconPicker.apiConfigOpen = !iconPicker.apiConfigOpen
+    renderIconPopoverContent()
+    return
+  }
+
+  if (e.target.closest('[data-pop-use-vector]')) {
+    void saveIconApiSettings('vector')
+    return
+  }
+
+  if (e.target.closest('[data-pop-save-api]')) {
+    void saveIconApiSettings('api')
+    return
+  }
+
+  if (e.target.closest('[data-pop-upload-dropzone]') || e.target.closest('[data-pop-upload-replace]')) {
+    elIconUploadInput?.click()
+    return
+  }
+
+  if (e.target.closest('[data-pop-upload-apply]') && isCustomImageIcon(iconPicker.uploadDataUrl)) {
+    const group = state.draftGroups.find((g) => g.id === iconPopoverGroupId)
+    applyIconToActivePopoverGroup(
+      iconPicker.uploadDataUrl,
+      `已将本地图标应用到「${group?.name || '未命名分组'}」，主面板已同步预览`
+    )
+    closeIconPopover()
+  }
+})
+
+elIconPopover?.addEventListener('input', (e) => {
+  if (e.target.closest?.('[data-pop-ai-prompt]')) {
+    iconPicker.aiPrompt = e.target.value || ''
+    return
+  }
+  if (e.target.closest?.('[data-pop-api-base]')) {
+    iconPicker.apiBaseDraft = e.target.value || ''
+    return
+  }
+  if (e.target.closest?.('[data-pop-api-key]')) {
+    iconPicker.apiKeyDraft = e.target.value || ''
+    return
+  }
+  if (e.target.closest?.('[data-pop-api-model]')) {
+    iconPicker.apiModelDraft = e.target.value || ''
+  }
+})
+
+elIconPopover?.addEventListener('keydown', (e) => {
+  if ((e.key === 'Enter' || e.key === ' ') && e.target.closest?.('[data-pop-upload-dropzone]')) {
+    e.preventDefault()
+    elIconUploadInput?.click()
+  }
+})
+
+elIconPopover?.addEventListener('dragover', (e) => {
+  const dz = e.target.closest?.('[data-pop-upload-dropzone]')
+  if (!dz) return
+  e.preventDefault()
+  dz.classList.add('dragover')
+})
+
+elIconPopover?.addEventListener('dragleave', (e) => {
+  const dz = e.target.closest?.('[data-pop-upload-dropzone]')
+  if (dz) dz.classList.remove('dragover')
+})
+
+elIconPopover?.addEventListener('drop', (e) => {
+  const dz = e.target.closest?.('[data-pop-upload-dropzone]')
+  if (!dz) return
+  e.preventDefault()
+  dz.classList.remove('dragover')
+  const file = e.dataTransfer?.files?.[0]
+  if (file) void handleUploadedIconFile(file)
+})
+
+elIconUploadInput?.addEventListener('change', (e) => {
+  const file = e.target.files?.[0]
+  if (file) void handleUploadedIconFile(file)
+  e.target.value = ''
 })
 
 document.addEventListener('keydown', (e) => {
@@ -860,7 +1454,7 @@ window.addEventListener('resize', () => {
     positionChatsPopover()
   }
   if (elIconPopover && !elIconPopover.classList.contains('hidden')) {
-    closeIconPopover()
+    positionIconPopover()
   }
 })
 
@@ -1302,7 +1896,16 @@ elManagerList?.addEventListener('input', (e) => {
         navItem.textContent = g.name.trim() || '未命名分组'
       }
       const navIcon = elManagerList.querySelector(`[data-mgr-select="${CSS.escape(gid)}"] .manager-nav-icon`)
-      if (navIcon) navIcon.innerHTML = renderGroupGlyphInnerHtml(g)
+      if (navIcon) {
+        navIcon.classList.toggle('is-art', isCustomImageIcon(g.icon))
+        navIcon.innerHTML = renderGroupGlyphInnerHtml(g)
+      }
+      if (iconPopoverGroupId === gid && elIconPopover && !elIconPopover.classList.contains('hidden')) {
+        const inspireBtn = elIconPopover.querySelector('[data-pop-inspire]')
+        if (inspireBtn) inspireBtn.textContent = `填入「${g.name.trim() || '未命名分组'}」灵感`
+        const miniTitle = elIconPopover.querySelector('.mini-row-title')
+        if (miniTitle) miniTitle.textContent = g.name.trim() || '未命名分组'
+      }
       updateManagerFooterMeta()
     }
   }
